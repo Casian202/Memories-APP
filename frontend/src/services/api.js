@@ -53,9 +53,17 @@ api.interceptors.response.use(
           originalRequest.headers.Authorization = `Bearer ${access_token}`
           return api(originalRequest)
         } catch (refreshError) {
-          localStorage.removeItem('access_token')
-          localStorage.removeItem('refresh_token')
-          window.location.href = '/login'
+          // Only log out on a real 401 from the refresh endpoint. Network
+          // errors / aborts / 5xx must NOT clear the session (this was the
+          // 'logged out when starting a moment' bug: the backend was busy
+          // and the refresh request failed, kicking the user to /login).
+          const status = refreshError?.response?.status
+          if (status === 401) {
+            localStorage.removeItem('access_token')
+            localStorage.removeItem('refresh_token')
+            window.location.href = '/login'
+          }
+          return Promise.reject(refreshError)
         }
       }
     }
