@@ -44,6 +44,7 @@ export default function MomentsPage() {
   const [formDuration, setFormDuration] = useState(30)
   const [formMode, setFormMode] = useState('mixed')
   const [formVertical, setFormVertical] = useState(false)
+  const [formAnalyze, setFormAnalyze] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
   // Music search/fetch inline
@@ -145,6 +146,7 @@ export default function MomentsPage() {
         duration_s: Number(formDuration),
         vertical: formVertical,
         mode: formMode,
+        analyze_actions: formAnalyze,
       })
       toast.success('Momentul a fost pornit')
       setShowForm(false)
@@ -310,7 +312,7 @@ export default function MomentsPage() {
                   <option value="videos">Doar videoclipuri</option>
                 </select>
               </div>
-              <div className="flex items-end pb-2">
+              <div className="flex flex-col gap-2 pb-2">
                 <label className="flex items-center gap-2 text-sm">
                   <input
                     type="checkbox"
@@ -318,6 +320,14 @@ export default function MomentsPage() {
                     onChange={e => setFormVertical(e.target.checked)}
                   />
                   Vertical (9:16)
+                </label>
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={formAnalyze}
+                    onChange={e => setFormAnalyze(e.target.checked)}
+                  />
+                  Analiza actiune (LLM) pentru clipuri
                 </label>
               </div>
             </div>

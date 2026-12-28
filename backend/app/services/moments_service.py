@@ -18,6 +18,7 @@ from sqlalchemy import select
 from app.config import settings
 from app.database import async_session
 from app.models.moment import Moment
+from app.services.action_analyzer_service import analyze_clip
 from app.models.music import MusicTrack
 from app.models.photo import Photo
 
@@ -102,14 +103,27 @@ async def _load_media(db, event_id: int = None, event_ids: list = None):
     return photos
 
 
-def _select_scene_durations(items, target_s):
-    """Per-scene durations: photos 3.2s, videos 4-6s; trim from the end to target."""
+def _select_scene_durations(items, target_s, action_map=None):
+    """Per-scene durations: photos ~3.4s, videos 4-6s; trim from the end to target.
+
+    When `action_map` (photo_id -> analyzer result) is provided, action clips
+    get shorter, punchier cuts (faster rhythm) and calm clips get longer ones.
+    """
     rng = random.Random(int(target_s))
     entries = []
     for item, media_type, path in items:
         if media_type == "video":
-            clip = min(VIDEO_CLIP_S, _ffprobe_duration(path) or VIDEO_CLIP_S)
-            clip = max(2.0, clip)
+            base = min(VIDEO_CLIP_S, _ffprobe_duration(path) or VIDEO_CLIP_S)
+            act = (action_map or {}).get(item.id)
+            if act and act.get("is_action"):
+                intensity = act.get("intensity", "medium")
+                if intensity == "high":
+                    base = max(2.0, base * 0.55)   # punchy fast cuts
+                elif intensity == "medium":
+                    base = max(2.5, base * 0.75)
+                else:
+                    base = max(3.0, base * 0.9)
+            clip = max(2.0, base)
             entries.append((item, media_type, path, round(clip, 2)))
         else:
             entries.append((item, media_type, path, PHOTO_SCENE_S))
@@ -364,7 +378,21 @@ async def background_render_moment(moment_id: int):
                     await db.commit()
                     return
 
-                entries, _ = _select_scene_durations(items, duration_s)
+                # Optional LLM action analysis (Qwen4 on the local Mac):
+                # only video clips are analyzed, and only when requested.
+                analyze_actions = bool(config.get("analyze_actions", False))
+                action_map = {}
+                if analyze_actions:
+                    video_items = [(it, mt, pth) for it, mt, pth in items if mt == "video"]
+                    for it, mt, pth in video_items[:6]:  # cap to keep it fast
+                        try:
+                            work = os.path.join(settings.UPLOAD_DIR, MOMENTS_SUBDIR,
+                                                f"_frames_{moment_id}_{it.id}")
+                            action_map[it.id] = analyze_clip(pth, work)
+                        except Exception as e:
+                            logger.warning(f"Action analysis failed for {it.id}: {e}")
+
+                entries, _ = _select_scene_durations(items, duration_s, action_map)
 
                 moment.status = "rendering"
                 moment.progress = 1

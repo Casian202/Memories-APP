@@ -45,6 +45,7 @@ class MomentCreate(BaseModel):
     duration_s: float = 30.0
     vertical: bool = False
     mode: str = "mixed"  # mixed | photos | videos
+    analyze_actions: bool = False  # LLM (Qwen4) analyzes video clips for action
 
 
 def _moment_dict(m: Moment) -> dict:
@@ -84,6 +85,7 @@ async def create_moment(
         "vertical": bool(body.vertical),
         "music_track_id": body.music_track_id,
         "title": body.title,
+        "analyze_actions": bool(body.analyze_actions),
     }
     moment = Moment(
         event_id=body.event_id,
@@ -119,6 +121,36 @@ async def preview_moment_selection(
     return await get_moment_preview(db, event_id=event_id,
                                     duration_s=duration_s, mode=mode,
                                     event_ids=ids)
+
+
+@router.get("/moments/analyze")
+async def analyze_clip_endpoint(
+    photo_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run the LLM action analyzer on a single video clip (no rendering).
+
+    Returns the decision map (is_action, intensity, segments, peak_times,
+    suggested rhythm) so the user can see what the model detected.
+    """
+    from app.models.photo import Photo
+    from app.services.action_analyzer_service import analyze_clip
+    import tempfile
+
+    result = await db.execute(select(Photo).where(Photo.id == photo_id))
+    photo = result.scalar_one_or_none()
+    if not photo or photo.media_type != "video":
+        raise HTTPException(status_code=404, detail="Clip video negasit")
+    full_path = os.path.join(settings.UPLOAD_DIR, photo.file_path)
+    if not os.path.isfile(full_path):
+        raise HTTPException(status_code=404, detail="Fisierul lipseste de pe disc")
+    work = tempfile.mkdtemp(prefix=f"act_{photo_id}_")
+    try:
+        return analyze_clip(full_path, work)
+    finally:
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)
 
 
 @router.get("/moments/{moment_id}")
