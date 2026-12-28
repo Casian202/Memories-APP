@@ -58,7 +58,11 @@ export default function MomentsPage() {
     try {
       const [m, e, t] = await Promise.all([
         listMoments(),
-        api.get('/events').then(r => r.data),
+        api.get('/events').then(r => {
+          const d = r.data
+          // /api/events returns {events: [...]} — accept both shapes
+          return Array.isArray(d) ? d : (d?.events ?? [])
+        }),
         listMusic(),
       ])
       setMoments(Array.isArray(m) ? m : [])
