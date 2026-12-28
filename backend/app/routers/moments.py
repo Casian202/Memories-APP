@@ -1,0 +1,163 @@
+"""
+Moments router: auto-generated video montages from event photos/videos.
+
+Endpoints (all under /api via api_router):
+  GET    /moments                  list moments (status, progress)
+  POST   /moments                  create + start background render
+  GET    /moments/{moment_id}      detail + status + progress
+  GET    /moments/{moment_id}/download  download rendered mp4
+  DELETE /moments/{moment_id}      delete moment + output file
+  GET    /moments/preview          what the auto-selection would pick
+"""
+import json
+import logging
+import os
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.database import get_db
+from app.models.moment import Moment
+from app.models.user import User
+from app.services.moments_service import (
+    MOMENTS_SUBDIR,
+    get_moment_preview,
+    start_background_render,
+)
+from app.utils.security import get_current_user
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+class MomentCreate(BaseModel):
+    """Body for POST /moments — all fields optional, sensible defaults."""
+    event_id: Optional[int] = None
+    title: Optional[str] = None
+    music_track_id: Optional[int] = None
+    duration_s: float = 30.0
+    vertical: bool = False
+    mode: str = "mixed"  # mixed | photos | videos
+
+
+def _moment_dict(m: Moment) -> dict:
+    return {
+        "id": m.id,
+        "event_id": m.event_id,
+        "title": m.title,
+        "config": json.loads(m.config) if m.config else None,
+        "status": m.status,
+        "progress": m.progress,
+        "output_path": m.output_path,
+        "error_message": m.error_message,
+        "created_at": m.created_at.isoformat() if m.created_at else None,
+    }
+
+
+@router.get("/moments", response_model=list)
+async def list_moments(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Moment).order_by(Moment.created_at.desc()))
+    moments = result.scalars().all()
+    return [_moment_dict(m) for m in moments]
+
+
+@router.post("/moments", status_code=status.HTTP_201_CREATED)
+async def create_moment(
+    body: MomentCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    config = {
+        "mode": body.mode if body.mode in ("mixed", "photos", "videos") else "mixed",
+        "duration_s": max(5.0, min(600.0, body.duration_s)),
+        "vertical": bool(body.vertical),
+        "music_track_id": body.music_track_id,
+        "title": body.title,
+    }
+    moment = Moment(
+        event_id=body.event_id,
+        title=(body.title or "").strip() or None,
+        config=json.dumps(config),
+        status="pending",
+        progress=0,
+        created_by=current_user.id,
+    )
+    db.add(moment)
+    await db.commit()
+    await db.refresh(moment)
+    start_background_render(moment.id)
+    return _moment_dict(moment)
+
+
+@router.get("/moments/preview")
+async def preview_moment_selection(
+    event_id: Optional[int] = None,
+    duration_s: float = 30.0,
+    mode: str = "mixed",
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await get_moment_preview(db, event_id=event_id,
+                                    duration_s=duration_s, mode=mode)
+
+
+@router.get("/moments/{moment_id}")
+async def get_moment(
+    moment_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Moment).where(Moment.id == moment_id))
+    moment = result.scalar_one_or_none()
+    if not moment:
+        raise HTTPException(status_code=404, detail="Moment negasit")
+    return _moment_dict(moment)
+
+
+@router.get("/moments/{moment_id}/download")
+async def download_moment(
+    moment_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Moment).where(Moment.id == moment_id))
+    moment = result.scalar_one_or_none()
+    if not moment:
+        raise HTTPException(status_code=404, detail="Moment negasit")
+    if not moment.output_path or moment.status != "done":
+        raise HTTPException(status_code=404, detail="Momentul nu este disponibil inca")
+    full_path = os.path.join(settings.UPLOAD_DIR, moment.output_path)
+    if not os.path.isfile(full_path):
+        raise HTTPException(status_code=404, detail="Fisierul lipseste de pe disc")
+    return FileResponse(full_path, media_type="video/mp4",
+                        filename=f"moment_{moment_id}.mp4")
+
+
+@router.delete("/moments/{moment_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_moment(
+    moment_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Moment).where(Moment.id == moment_id))
+    moment = result.scalar_one_or_none()
+    if not moment:
+        raise HTTPException(status_code=404, detail="Moment negasit")
+    if moment.output_path:
+        try:
+            full_path = os.path.join(settings.UPLOAD_DIR, moment.output_path)
+            if os.path.isfile(full_path):
+                os.remove(full_path)
+        except OSError:
+            logger.warning(f"Could not remove moment file {moment.output_path}")
+    await db.delete(moment)
+    await db.commit()

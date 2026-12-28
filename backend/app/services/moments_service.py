@@ -1,0 +1,355 @@
+"""
+Background video montage (moment) generation service.
+Selects photos/videos from events, builds an ffmpeg command with Ken Burns
+effects, xfade transitions and library music, then renders it in a thread pool
+(pattern: transcode_service). Only one render runs at a time.
+"""
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import subprocess
+import time
+
+from sqlalchemy import select
+
+from app.config import settings
+from app.database import async_session
+from app.models.moment import Moment
+from app.models.music import MusicTrack
+from app.models.photo import Photo
+
+logger = logging.getLogger(__name__)
+
+MOMENTS_SUBDIR = "moments"
+VIDEO_CLIP_S = 5.0              # default clip length for video sources
+XFADE_S = 0.5                   # crossfade duration between scenes
+PHOTO_SCENE_S = 3.2             # default photo scene length
+PHOTO_ZOOM_END = 1.08           # Ken Burns final zoom
+PROGRESS_INTERVAL = 2.0         # seconds between progress polls
+MAX_SCENES = 40                 # hard cap for memory/cpu
+
+_render_lock = None             # lazily created asyncio.Lock (max 1 render)
+
+_FONTS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+]
+
+
+def _get_render_lock():
+    global _render_lock
+    if _render_lock is None:
+        _render_lock = asyncio.Lock()
+    return _render_lock
+
+
+def _abs_path(file_path: str) -> str:
+    if os.path.isabs(file_path):
+        return file_path
+    return os.path.join(settings.UPLOAD_DIR, file_path)
+
+
+def _find_font() -> str:
+    for font in _FONTS:
+        if os.path.exists(font):
+            return font
+    return ""
+
+
+def _ffprobe_duration(file_path: str) -> float:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", file_path],
+            capture_output=True, text=True, timeout=10,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return max(0.1, float(out.stdout.strip()))
+    except Exception:
+        pass
+    return 0.0
+
+
+def _drawtext_escape(text: str) -> str:
+    text = re.sub(r"['\\%:]", lambda m: "\\" + m.group(0), text)
+    return text
+
+
+async def _load_media(db, event_id: int = None):
+    """Photos/videos, chronologically ordered (event date, created_at, filename)."""
+    query = select(Photo).where(Photo.media_type.in_(["image", "video"]))
+    if event_id is not None:
+        query = query.where(Photo.event_id == event_id)
+    result = await db.execute(query)
+    photos = list(result.scalars().all())
+    from app.models.event import Event
+    ev_result = await db.execute(select(Event))
+    ev_dates = {e.id: e.event_date for e in ev_result.scalars().all()}
+    photos.sort(key=lambda p: (str(ev_dates.get(p.event_id) or ""),
+                               str(p.created_at or ""), p.filename or ""))
+    return photos
+
+
+def _select_scene_durations(items, target_s):
+    """Per-scene durations: photos 3.2s, videos 4-6s; trim from the end to target."""
+    rng = random.Random(int(target_s))
+    entries = []
+    for item, media_type, path in items:
+        if media_type == "video":
+            clip = min(VIDEO_CLIP_S, _ffprobe_duration(path) or VIDEO_CLIP_S)
+            clip = max(2.0, clip)
+            entries.append((item, media_type, path, round(clip, 2)))
+        else:
+            entries.append((item, media_type, path, PHOTO_SCENE_S))
+    total = sum(d for *_, d in entries)
+    while len(entries) > 1 and total > target_s:
+        total -= entries[-1][3]
+        entries.pop()
+    return entries, round(total, 2)
+
+
+async def get_moment_preview(db, event_id: int = None, duration_s: float = 30.0,
+                             mode: str = "mixed"):
+    """Automatic selection preview (no rendering)."""
+    photos = await _load_media(db, event_id)
+    if mode == "photos":
+        photos = [p for p in photos if p.media_type == "image"]
+    elif mode == "videos":
+        photos = [p for p in photos if p.media_type == "video"]
+    items = [(p, p.media_type, _abs_path(p.file_path))
+             for p in photos if os.path.isfile(_abs_path(p.file_path))]
+    items = items[:MAX_SCENES]
+    if not items:
+        return {"selected": [], "estimated_duration_s": 0.0,
+                "photo_count": 0, "video_count": 0}
+    entries, total = _select_scene_durations(items, duration_s)
+    return {
+        "selected": [
+            {"photo_id": item.id, "filename": item.filename,
+             "media_type": mt, "duration_s": d}
+            for item, mt, _, d in entries
+        ],
+        "estimated_duration_s": total,
+        "photo_count": sum(1 for _, mt, _, _ in entries if mt == "image"),
+        "video_count": sum(1 for _, mt, _, _ in entries if mt == "video"),
+    }
+
+
+def _build_command(entries, music_path, out_path, W, H, fps, title, font_path):
+    """Full ffmpeg command: scene normalization, Ken Burns, xfade, title, music."""
+    cmd = ["ffmpeg", "-y"]
+    n = len(entries)
+    for i, (_, mt, path, dur) in enumerate(entries):
+        if mt == "image":
+            cmd += ["-loop", "1", "-t", f"{dur:.2f}", "-i", path]
+        else:
+            cmd += ["-t", f"{dur:.2f}", "-i", path]
+    music_idx = None
+    if music_path:
+        cmd += ["-i", music_path]
+        music_idx = len(entries)
+
+    W_, H_ = str(W), str(H)
+    filter_parts = []
+
+    for i, (_, mt, _, dur) in enumerate(entries):
+        base = (f"[{i}:v]scale={W_}:{H_}:force_original_aspect_ratio=increase,"
+                f"crop={W_}:{H_},setsar=1,fps={fps},format=yuv420p")
+        if mt == "image":
+            inc = PHOTO_ZOOM_END / max(1.0, dur * fps)
+            if i % 2 == 0:
+                xf = "x='iw/2-(iw/zoom/2)':y='if(lt(zoom,1.04),ih/2-(ih/zoom/2),0)'"
+            else:
+                xf = "x='if(lt(zoom,1.04),0,iw-iw/zoom)':y='ih/2-(ih/zoom/2)'"
+            filter_parts.append(
+                f"{base},zoompan=z='min(zoom+{inc:.8f},{PHOTO_ZOOM_END})':{xf}"
+                f":d=1:s={W_}x{H_}:fps={fps}[v{i}]"
+            )
+        else:
+            filter_parts.append(f"{base}[v{i}]")
+
+    offset = 0.0
+    if n > 1:
+        # Iterative xfade: prev starts as the first scene output; each step
+        # crossfades prev with scene [i] and produces a new accumulated label.
+        prev = "[v0]"
+        for i in range(1, n):
+            offset += entries[i - 1][3] - XFADE_S
+            out_label = f"vx{i}" if i < n - 1 else "vout"
+            filter_parts.append(
+                f"{prev}[v{i}]xfade=transition=fade:duration={XFADE_S}:"
+                f"offset={max(0.0, offset):.2f}[{out_label}]"
+            )
+            prev = f"[{out_label}]"
+        final_video = "[vout]"
+        total_s = offset + entries[-1][3]
+    else:
+        final_video = "[v0]"
+        total_s = entries[0][3]
+
+    if title and font_path:
+        esc = _drawtext_escape(title)
+        filter_parts.append(
+            f"{final_video}drawtext=fontfile='{font_path}':text='{esc}':"
+            f"fontsize={max(28, H // 22)}:fontcolor=white@0.9:"
+            f"box=1:boxcolor=black@0.35:boxborderw=18:"
+            f"x=(w-text_w)/2:y=h-th-h/12[vtext]"
+        )
+        final_video = "[vtext]"
+
+    audio_label = None
+    if music_idx is not None:
+        fade_start = max(0.5, total_s - 3.0)
+        filter_parts.append(
+            f"[{music_idx}:a]atrim=0:{total_s:.2f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d=1.5,afade=t=out:st={fade_start:.2f}:d=3,"
+            f"aformat=sample_rates=44100:channel_layouts=stereo[music]"
+        )
+        audio_label = "[music]"
+
+    cmd += ["-filter_complex", ";".join(filter_parts), "-map", final_video]
+    if audio_label:
+        cmd += ["-map", audio_label]
+    cmd += [
+        "-c:v", "libx264", "-preset", "medium", "-crf", "23",
+        "-c:a", "aac", "-b:a", "192k",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-t", f"{total_s:.2f}",
+        out_path,
+    ]
+    return cmd, round(total_s, 2)
+
+
+def _sync_render(moments_id: int, entries, music_path, out_path, W, H, fps,
+                 title, font_path, loop, moment_id_ref):
+    """Synchronous ffmpeg render with progress polling (runs in thread pool)."""
+    cmd, total_s = _build_command(entries, music_path, out_path, W, H, fps,
+                                  title, font_path)
+    logger.info(f"Moment {moments_id}: running ffmpeg ({total_s}s target)")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True)
+    start = time.time()
+    while proc.poll() is None:
+        try:
+            pct = min(99, int(((time.time() - start) / max(1.0, total_s)) * 100))
+            asyncio.run_coroutine_threadsafe(_update_progress(moment_id_ref, pct), loop)
+        except Exception:
+            pass
+        time.sleep(PROGRESS_INTERVAL)
+    stderr = proc.stderr.read() if proc.stderr else ""
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg exit {proc.returncode}: {stderr[-2000:]}")
+    return total_s
+
+
+async def _update_progress(moments_id: int, pct: int):
+    try:
+        async with async_session() as db:
+            result = await db.execute(select(Moment).where(Moment.id == moments_id))
+            moment = result.scalar_one_or_none()
+            if moment and moment.status == "rendering":
+                moment.progress = max(0, min(99, pct))
+                await db.commit()
+    except Exception:
+        pass
+
+
+async def background_render_moment(moment_id: int):
+    """Render a moment montage in the background (max 1 render at a time)."""
+    lock = _get_render_lock()
+    async with lock:
+        loop = asyncio.get_event_loop()
+        try:
+            async with async_session() as db:
+                result = await db.execute(select(Moment).where(Moment.id == moment_id))
+                moment = result.scalar_one_or_none()
+                if not moment:
+                    return
+                try:
+                    config = json.loads(moment.config) if moment.config else {}
+                except (ValueError, TypeError):
+                    config = {}
+                mode = config.get("mode", "mixed")
+                duration_s = float(config.get("duration_s", 30.0))
+                vertical = bool(config.get("vertical", False))
+                title = (moment.title or config.get("title") or "").strip()
+                music_track_id = config.get("music_track_id")
+
+                music_path = None
+                if music_track_id:
+                    mres = await db.execute(
+                        select(MusicTrack).where(MusicTrack.id == music_track_id))
+                    track = mres.scalar_one_or_none()
+                    if track:
+                        mp = _abs_path(track.file_path)
+                        if os.path.isfile(mp):
+                            music_path = mp
+
+                photos = await _load_media(db, moment.event_id)
+                if mode == "photos":
+                    photos = [p for p in photos if p.media_type == "image"]
+                elif mode == "videos":
+                    photos = [p for p in photos if p.media_type == "video"]
+                items = [(p, p.media_type, _abs_path(p.file_path))
+                         for p in photos if os.path.isfile(_abs_path(p.file_path))]
+                items = items[:MAX_SCENES]
+
+                if not items:
+                    moment.status = "error"
+                    moment.error_message = "Niciun media gasit pentru moment"
+                    await db.commit()
+                    return
+
+                entries, _ = _select_scene_durations(items, duration_s)
+
+                moment.status = "rendering"
+                moment.progress = 1
+                moment.error_message = None
+                await db.commit()
+
+            W, H = (1080, 1920) if vertical else (1920, 1080)
+            fps = 30
+            font_path = _find_font()
+
+            moments_dir = os.path.join(settings.UPLOAD_DIR, MOMENTS_SUBDIR)
+            os.makedirs(moments_dir, exist_ok=True)
+            out_path = os.path.join(moments_dir, f"moment_{moment_id}.mp4")
+
+            await loop.run_in_executor(
+                None, _sync_render, moment_id, entries, music_path, out_path,
+                W, H, fps, title, font_path, loop, moment_id
+            )
+
+            async with async_session() as db:
+                result = await db.execute(select(Moment).where(Moment.id == moment_id))
+                moment = result.scalar_one_or_none()
+                if moment:
+                    moment.output_path = os.path.join(MOMENTS_SUBDIR,
+                                                      f"moment_{moment_id}.mp4")
+                    moment.status = "done"
+                    moment.progress = 100
+                    await db.commit()
+            logger.info(f"Moment {moment_id}: render complete -> {out_path}")
+        except Exception as e:
+            logger.error(f"Moment {moment_id}: render failed: {e}")
+            try:
+                async with async_session() as db:
+                    result = await db.execute(
+                        select(Moment).where(Moment.id == moment_id))
+                    moment = result.scalar_one_or_none()
+                    if moment:
+                        moment.status = "error"
+                        moment.error_message = str(e)[:2000]
+                        await db.commit()
+            except Exception:
+                pass
+
+
+def start_background_render(moment_id: int):
+    """Launch background moment rendering as an asyncio task."""
+    loop = asyncio.get_event_loop()
+    loop.create_task(background_render_moment(moment_id))

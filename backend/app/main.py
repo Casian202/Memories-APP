@@ -155,6 +155,7 @@ os.makedirs(os.path.join(settings.UPLOAD_DIR, "events"), exist_ok=True)
 os.makedirs(os.path.join(settings.UPLOAD_DIR, "surprises"), exist_ok=True)
 os.makedirs(os.path.join(settings.UPLOAD_DIR, "coming_soon"), exist_ok=True)
 os.makedirs(os.path.join(settings.UPLOAD_DIR, "music"), exist_ok=True)
+os.makedirs(os.path.join(settings.UPLOAD_DIR, "moments"), exist_ok=True)
 os.makedirs(os.path.join(settings.UPLOAD_DIR, "themes"), exist_ok=True)
 os.makedirs(settings.BACKUP_DIR, exist_ok=True)
 
