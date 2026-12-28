@@ -21,6 +21,7 @@ const menuItems = [
   { path: '/surprises', label: 'Surprize', icon: Gift },
   // Coming Soon is inserted dynamically after Surprises
   { path: '/motivations', label: 'Motivații', icon: Heart },
+  { path: '/moments', label: 'Momente', icon: Clapperboard },
   { path: '/settings', label: 'Setări', icon: Settings },
 ]
 

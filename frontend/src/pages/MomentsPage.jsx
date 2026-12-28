@@ -1,0 +1,366 @@
+import { useEffect, useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import { Clapperboard, Film, Music, Plus, Search, Trash2, X } from 'lucide-react'
+import toast from 'react-hot-toast'
+import { listMoments, createMoment, deleteMoment, downloadMomentBlob } from '../services/moments'
+import { listMusic, searchMusic, fetchMusic } from '../services/music'
+import api from '../services/api'
+
+const STATUS_LABEL = {
+  pending: 'In asteptare',
+  rendering: 'Se redaie',
+  done: 'Gata',
+  error: 'Eroare',
+}
+
+function StatusBadge({ status }) {
+  const styles = {
+    pending: 'bg-black/5 text-gray-500',
+    rendering: 'bg-primary text-white',
+    done: 'bg-green-100 text-green-700',
+    error: 'bg-red-100 text-red-700',
+  }
+  return (
+    <span className={`text-xs rounded-full px-2.5 py-1 ${styles[status] || styles.pending}`}>
+      {STATUS_LABEL[status] || status}
+    </span>
+  )
+}
+
+export default function MomentsPage() {
+  const [searchParams] = useSearchParams()
+  const presetEventId = searchParams.get('event') || ''
+
+  const [moments, setMoments] = useState([])
+  const [events, setEvents] = useState([])
+  const [musicTracks, setMusicTracks] = useState([])
+  const [showForm, setShowForm] = useState(Boolean(presetEventId))
+  const [loading, setLoading] = useState(true)
+
+  // Form state
+  const [formEventId, setFormEventId] = useState(presetEventId)
+  const [formTitle, setFormTitle] = useState('')
+  const [formMusicId, setFormMusicId] = useState('')
+  const [formDuration, setFormDuration] = useState(30)
+  const [formMode, setFormMode] = useState('mixed')
+  const [formVertical, setFormVertical] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+
+  // Music search/fetch inline
+  const [musicQuery, setMusicQuery] = useState('')
+  const [searchResults, setSearchResults] = useState([])
+  const [searching, setSearching] = useState(false)
+
+  // Video playback (blob URLs, since the download endpoint needs auth)
+  const [videoUrls, setVideoUrls] = useState({})
+
+  const load = async () => {
+    try {
+      const [m, e, t] = await Promise.all([
+        listMoments(),
+        api.get('/events').then(r => r.data),
+        listMusic(),
+      ])
+      setMoments(Array.isArray(m) ? m : [])
+      setEvents(Array.isArray(e) ? e : [])
+      setMusicTracks(Array.isArray(t) ? t : [])
+    } catch {
+      toast.error('Nu am putut incarca momentele')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    load()
+  }, [])
+
+  // Poll while any moment is pending/rendering
+  useEffect(() => {
+    const hasActive = moments.some(m => m.status === 'pending' || m.status === 'rendering')
+    if (!hasActive) return
+    const t = setInterval(() => {
+      listMoments().then(m => setMoments(Array.isArray(m) ? m : [])).catch(() => {})
+    }, 3000)
+    return () => clearInterval(t)
+  }, [moments])
+
+  const ensureVideoUrl = async (moment) => {
+    if (videoUrls[moment.id] || moment.status !== 'done') return
+    try {
+      const url = await downloadMomentBlob(moment.id)
+      setVideoUrls(prev => ({ ...prev, [moment.id]: url }))
+    } catch {
+      toast.error('Nu am putut incarca video-ul')
+    }
+  }
+
+  useEffect(() => {
+    moments.filter(m => m.status === 'done').forEach(ensureVideoUrl)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [moments])
+
+  const handleSearch = async () => {
+    if (!musicQuery.trim()) return
+    setSearching(true)
+    try {
+      const res = await searchMusic(musicQuery.trim())
+      setSearchResults(Array.isArray(res?.results) ? res.results : [])
+    } catch {
+      toast.error('Cautarea a esuat')
+    } finally {
+      setSearching(false)
+    }
+  }
+
+  const handleFetch = async (result) => {
+    try {
+      const track = await fetchMusic({
+        url: result.stream_url || result.url,
+        title: result.title,
+      })
+      toast.success('Piesa adaugata in library')
+      setSearchResults([])
+      setMusicQuery('')
+      setFormMusicId(String(track.id))
+      const t = await listMusic()
+      setMusicTracks(Array.isArray(t) ? t : [])
+    } catch {
+      toast.error('Nu am putut descarca piesa')
+    }
+  }
+
+  const handleSubmit = async (e) => {
+    e.preventDefault()
+    setSubmitting(true)
+    try {
+      await createMoment({
+        event_id: formEventId ? Number(formEventId) : null,
+        title: formTitle || null,
+        music_track_id: formMusicId ? Number(formMusicId) : null,
+        duration_s: Number(formDuration),
+        vertical: formVertical,
+        mode: formMode,
+      })
+      toast.success('Momentul a fost pornit')
+      setShowForm(false)
+      setFormTitle('')
+      await load()
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Nu am putut crea momentul')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleDelete = async (id) => {
+    if (!window.confirm('Stergi acest moment?')) return
+    try {
+      await deleteMoment(id)
+      setMoments(prev => prev.filter(m => m.id !== id))
+      toast.success('Moment stears')
+    } catch {
+      toast.error('Nu am putut sterge')
+    }
+  }
+
+  const doneCount = useMemo(() => moments.filter(m => m.status === 'done').length, [moments])
+
+  return (
+    <div className="p-6 max-w-5xl mx-auto">
+      <div className="page-header flex items-center justify-between mb-6">
+        <div className="flex items-center gap-3">
+          <Clapperboard className="w-7 h-7 text-primary" />
+          <div>
+            <h1 className="text-2xl font-semibold">Momente</h1>
+            <p className="text-sm text-gray-500">
+              Montage video generate automat din pozele si videoclipurile tale
+              {doneCount > 0 && ` - ${doneCount} gata`}
+            </p>
+          </div>
+        </div>
+        <button
+          className="btn btn-primary flex items-center gap-2"
+          onClick={() => setShowForm(true)}
+        >
+          <Plus className="w-4 h-4" />
+          Moment nou
+        </button>
+      </div>
+
+      {showForm && (
+        <div className="card p-5 mb-6">
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="font-medium">Creeaza un moment</h2>
+            <button className="btn-ghost" onClick={() => setShowForm(false)}>
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="label">Eveniment (optional)</label>
+                <select
+                  className="input"
+                  value={formEventId}
+                  onChange={e => setFormEventId(e.target.value)}
+                >
+                  <option value="">Toata libraria</option>
+                  {events.map(ev => (
+                    <option key={ev.id} value={ev.id}>{ev.title}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="label">Titlu</label>
+                <input
+                  className="input"
+                  placeholder="Ex: Vacanta noastra"
+                  value={formTitle}
+                  onChange={e => setFormTitle(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="label">Muzica din library (optional)</label>
+              <div className="flex gap-2">
+                <select
+                  className="input flex-1"
+                  value={formMusicId}
+                  onChange={e => setFormMusicId(e.target.value)}
+                >
+                  <option value="">Fara muzica</option>
+                  {musicTracks.map(t => (
+                    <option key={t.id} value={t.id}>
+                      {t.title}{t.artist ? ` - ${t.artist}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex gap-2 mt-2">
+                <input
+                  className="input flex-1"
+                  placeholder="Cauta online (ex: lofi, piano)"
+                  value={musicQuery}
+                  onChange={e => setMusicQuery(e.target.value)}
+                  onKeyDown={e => e.key === 'Enter' && (e.preventDefault(), handleSearch())}
+                />
+                <button type="button" className="btn btn-ghost" onClick={handleSearch} disabled={searching}>
+                  <Search className="w-4 h-4" />
+                  {searching ? 'Caut...' : 'Cauta'}
+                </button>
+              </div>
+              {searchResults.length > 0 && (
+                <div className="mt-2 space-y-1 max-h-40 overflow-y-auto">
+                  {searchResults.map((r, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      className="w-full text-left px-3 py-2 rounded-lg hover:bg-black/5 text-sm flex items-center justify-between"
+                      onClick={() => handleFetch(r)}
+                    >
+                      <span>{r.title}{r.artist ? ` - ${r.artist}` : ''}</span>
+                      <Music className="w-4 h-4 text-gray-500" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label className="label">Durata (secunde)</label>
+                <input
+                  type="number" min="5" max="600" className="input"
+                  value={formDuration}
+                  onChange={e => setFormDuration(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="label">Mod</label>
+                <select className="input" value={formMode} onChange={e => setFormMode(e.target.value)}>
+                  <option value="mixed">Mix</option>
+                  <option value="photos">Doar poze</option>
+                  <option value="videos">Doar videoclipuri</option>
+                </select>
+              </div>
+              <div className="flex items-end pb-2">
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={formVertical}
+                    onChange={e => setFormVertical(e.target.checked)}
+                  />
+                  Vertical (9:16)
+                </label>
+              </div>
+            </div>
+
+            <button type="submit" className="btn btn-primary" disabled={submitting}>
+              {submitting ? 'Se porneste...' : 'Genereaza moment'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="skeleton h-32" />
+      ) : moments.length === 0 ? (
+        <div className="card p-10 text-center">
+          <Film className="w-10 h-10 mx-auto text-gray-500 mb-3" />
+          <p className="text-gray-500">Niciun moment inca. Creeaza primul tau montage.</p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {moments.map(m => (
+            <div key={m.id} className="card p-5">
+              <div className="flex items-center justify-between mb-3">
+                <div>
+                  <h3 className="font-medium">{m.title || `Moment #${m.id}`}</h3>
+                  <p className="text-xs text-gray-500">
+                    {new Date(m.created_at).toLocaleString('ro-RO')}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <StatusBadge status={m.status} />
+                  <button className="btn-ghost" onClick={() => handleDelete(m.id)}>
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {(m.status === 'rendering' || m.status === 'pending') && (
+                <div className="mb-3">
+                  <div className="h-2 rounded-full bg-black/5 overflow-hidden">
+                    <div
+                      className="h-full bg-primary transition-all"
+                      style={{ width: `${m.progress || 0}%` }}
+                    />
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1">
+                    {m.status === 'pending' ? 'In coada...' : `Procesare ${m.progress || 0}%`}
+                  </p>
+                </div>
+              )}
+
+              {m.status === 'error' && (
+                <p className="text-sm text-red-600 mb-2">{m.error_message || 'Randare esuata'}</p>
+              )}
+
+              {m.status === 'done' && (
+                <div>
+                  {videoUrls[m.id] ? (
+                    <video controls className="w-full rounded-lg" src={videoUrls[m.id]} />
+                  ) : (
+                    <div className="skeleton h-48 rounded-lg" />
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}

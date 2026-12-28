@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './context/AuthContext'
 import { ThemeProvider } from './context/ThemeContext'
 import LoginPage from './pages/LoginPage'
 import DashboardPage from './pages/DashboardPage'
+import MomentsPage from './pages/MomentsPage'
 import EventsPage from './pages/EventsPage'
 import EventDetailPage from './pages/EventDetailPage'
 import SurprisesPage from './pages/SurprisesPage'
@@ -80,6 +81,7 @@ function AppRoutes() {
         <Route path="coming-soon" element={<ComingSoonPage />} />
         <Route path="coming-soon/:pageId" element={<ComingSoonPage />} />
         <Route path="motivations" element={<MotivationsPage />} />
+        <Route path="moments" element={<MomentsPage />} />
         <Route path="admin" element={
           <ProtectedRoute adminOnly>
             <AdminPage />

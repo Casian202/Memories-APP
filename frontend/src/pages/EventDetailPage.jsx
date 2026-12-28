@@ -273,6 +273,12 @@ export default function EventDetailPage() {
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
+            <button
+              className="btn btn-ghost"
+              onClick={() => navigate('/moments?event=' + id)}
+            >
+              Genereaza moment
+            </button>
             <h1 className="text-2xl sm:text-3xl font-bold text-white drop-shadow-lg">{event.title}</h1>
             <div className="flex flex-wrap items-center gap-3 text-sm text-white/80 mt-1">
               <div className="flex items-center gap-1">
