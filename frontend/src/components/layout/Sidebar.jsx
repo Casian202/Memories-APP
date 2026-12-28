@@ -10,7 +10,8 @@ import {
   X,
   Heart as Logo,
   Clock,
-  Sparkles
+  Sparkles,
+  Clapperboard
 } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import api from '../../services/api'
