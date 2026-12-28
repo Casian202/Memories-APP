@@ -597,10 +597,20 @@ async def background_render_moment(moment_id: int):
                     # LLM call in a thread pool: it can take up to ~2 minutes
                     # and must NOT block the event loop (would freeze every
                     # other request and make the client abort / get logged out).
-                    edl = await loop.run_in_executor(
-                        None, lambda: direct_trailer(items, title=title,
-                                                     duration_s=duration_s,
-                                                     vertical=vertical))
+                    # Retry once: Qwen4 is a reasoning model and occasionally
+                    # returns a reply without a parseable JSON EDL.
+                    edl = None
+                    for attempt in (1, 2):
+                        edl = await loop.run_in_executor(
+                            None, lambda: direct_trailer(items, title=title,
+                                                         duration_s=duration_s,
+                                                         vertical=vertical))
+                        if edl:
+                            break
+                        logger.warning(
+                            f"Moment {moment_id}: trailer EDL attempt {attempt} "
+                            f"returned nothing, retrying" if attempt == 1 else
+                            f"Moment {moment_id}: trailer EDL failed twice")
                     if edl:
                         _render_trailer(moment_id, edl, items, music_path, out_path,
                                         W, H, fps, font_path, loop)
@@ -617,6 +627,9 @@ async def background_render_moment(moment_id: int):
                         logger.info(f"Moment {moment_id}: trailer rendered")
                         return
                     # LLM unavailable -> fall through to the normal montage
+                    logger.warning(
+                        f"Moment {moment_id}: style=trailer but no EDL; "
+                        f"falling back to classic montage")
 
                 # Optional LLM action analysis (Qwen4 on the local Mac):
                 # only video clips are analyzed, and only when requested.

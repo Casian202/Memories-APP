@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { Clapperboard, Film, Music, Plus, Search, Trash2, X } from 'lucide-react'
+import { Clapperboard, Download, Film, Music, Plus, Search, Trash2, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { listMoments, createMoment, deleteMoment, downloadMomentBlob, listTrash, restoreMoment, purgeMoment } from '../services/moments'
 import { listMusic, searchMusic, fetchMusic } from '../services/music'
@@ -194,6 +194,26 @@ export default function MomentsPage() {
       toast.success('Moment șters definitiv')
     } catch {
       toast.error('Nu l-am putut șterge')
+    }
+  }
+
+  const handleDownload = async (moment) => {
+    try {
+      // Reuse the blob already loaded for the player when possible
+      let url = videoUrls[moment.id]
+      if (!url) {
+        url = await downloadMomentBlob(moment.id)
+        setVideoUrls(prev => ({ ...prev, [moment.id]: url }))
+      }
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `moment_${moment.id}.mp4`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      toast.success('Download pornit')
+    } catch {
+      toast.error('Nu am putut descărca momentul')
     }
   }
 
@@ -424,6 +444,13 @@ export default function MomentsPage() {
                   ) : (
                     <div className="skeleton h-48 rounded-lg" />
                   )}
+                  <button
+                    className="btn btn-ghost mt-3 flex items-center gap-2 text-sm"
+                    onClick={() => handleDownload(m)}
+                  >
+                    <Download className="w-4 h-4" />
+                    Download
+                  </button>
                 </div>
               )}
             </div>
