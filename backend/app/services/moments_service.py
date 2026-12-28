@@ -308,9 +308,21 @@ def _render_trailer(moment_id, edl, items, music_path, out_path, W, H, fps,
                 if not entry:
                     continue
                 mt, pth = entry
+                start = float(sc.get("start", 0))
+                dur = float(sc.get("duration_s", 2.0))
+                # Validate against the real clip: a start beyond the clip end
+                # or a duration longer than the remaining span makes ffmpeg
+                # read an empty stream ("received no packets", exit 234).
+                if mt == "video":
+                    clip_dur = _ffprobe_duration(pth)
+                    if clip_dur > 0:
+                        if start >= clip_dur:
+                            start = max(0.0, clip_dur - 1.0)
+                        if start + dur > clip_dur:
+                            dur = max(0.5, clip_dur - start)
                 scenes.append({"kind": "media", "mt": mt, "path": pth,
-                               "start": float(sc.get("start", 0)),
-                               "dur": float(sc.get("duration_s", 2.0)),
+                               "start": start,
+                               "dur": dur,
                                "transition": sc.get("transition", "fade"),
                                "slow_mo": bool(sc.get("slow_mo", False)),
                                "act": act_name})
@@ -329,7 +341,10 @@ def _render_trailer(moment_id, edl, items, music_path, out_path, W, H, fps,
                 # slow-mo doubles the playback time: read 2x the source span
                 # so setpts=2.0*PTS yields exactly the scene duration.
                 span = sc["dur"] * (2.0 if sc.get("slow_mo") else 1.0)
-                cmd += ["-ss", f"{sc['start']:.2f}", "-t", f"{span:.2f}",
+                # Probesize/analyzeduration keep ffmpeg from picking a stray
+                # mjpeg/thumbnail stream instead of the real h264 video.
+                cmd += ["-analyzeduration", "50M", "-probesize", "50M",
+                        "-ss", f"{sc['start']:.2f}", "-t", f"{span:.2f}",
                         "-i", sc["path"]]
             media_inputs.append(i)
     # Music is appended after all media inputs; its index equals the number
