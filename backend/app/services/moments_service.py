@@ -594,9 +594,13 @@ async def background_render_moment(moment_id: int):
                 # from the library and the renderer follows it act by act.
                 style = config.get("style", "")
                 if style == "trailer":
-                    edl = direct_trailer(items, title=title,
-                                         duration_s=duration_s,
-                                         vertical=vertical)
+                    # LLM call in a thread pool: it can take up to ~2 minutes
+                    # and must NOT block the event loop (would freeze every
+                    # other request and make the client abort / get logged out).
+                    edl = await loop.run_in_executor(
+                        None, lambda: direct_trailer(items, title=title,
+                                                     duration_s=duration_s,
+                                                     vertical=vertical))
                     if edl:
                         _render_trailer(moment_id, edl, items, music_path, out_path,
                                         W, H, fps, font_path, loop)
@@ -624,7 +628,8 @@ async def background_render_moment(moment_id: int):
                         try:
                             work = os.path.join(settings.UPLOAD_DIR, MOMENTS_SUBDIR,
                                                 f"_frames_{moment_id}_{it.id}")
-                            action_map[it.id] = analyze_clip(pth, work)
+                            action_map[it.id] = await loop.run_in_executor(
+                                None, lambda p=pth, w=work: analyze_clip(p, w))
                         except Exception as e:
                             logger.warning(f"Action analysis failed for {it.id}: {e}")
 
