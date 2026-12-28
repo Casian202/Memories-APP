@@ -45,6 +45,7 @@ export default function MomentsPage() {
   const [formMode, setFormMode] = useState('mixed')
   const [formVertical, setFormVertical] = useState(false)
   const [formAnalyze, setFormAnalyze] = useState(false)
+  const [formStyle, setFormStyle] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
   // Music search/fetch inline
@@ -147,6 +148,7 @@ export default function MomentsPage() {
         vertical: formVertical,
         mode: formMode,
         analyze_actions: formAnalyze,
+        style: formStyle,
       })
       toast.success('Momentul a fost pornit')
       setShowForm(false)
@@ -310,6 +312,13 @@ export default function MomentsPage() {
                   <option value="mixed">Mix</option>
                   <option value="photos">Doar poze</option>
                   <option value="videos">Doar videoclipuri</option>
+                </select>
+              </div>
+              <div>
+                <label className="label">Stil</label>
+                <select className="input" value={formStyle} onChange={e => setFormStyle(e.target.value)}>
+                  <option value="">Montaj clasic</option>
+                  <option value="trailer">Movie trailer (LLM)</option>
                 </select>
               </div>
               <div className="flex flex-col gap-2 pb-2">

@@ -46,6 +46,7 @@ class MomentCreate(BaseModel):
     vertical: bool = False
     mode: str = "mixed"  # mixed | photos | videos
     analyze_actions: bool = False  # LLM (Qwen4) analyzes video clips for action
+    style: str = ""  # empty = montage; 'trailer' = movie trailer (LLM EDL)
 
 
 def _moment_dict(m: Moment) -> dict:
@@ -86,6 +87,7 @@ async def create_moment(
         "music_track_id": body.music_track_id,
         "title": body.title,
         "analyze_actions": bool(body.analyze_actions),
+        "style": body.style if body.style in ('', 'trailer') else '',
     }
     moment = Moment(
         event_id=body.event_id,

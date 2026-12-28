@@ -19,6 +19,7 @@ from app.config import settings
 from app.database import async_session
 from app.models.moment import Moment
 from app.services.action_analyzer_service import analyze_clip
+from app.services.trailer_director_service import direct_trailer
 from app.models.music import MusicTrack
 from app.models.photo import Photo
 
@@ -279,6 +280,189 @@ def _build_command(entries, music_path, out_path, W, H, fps, title, font_path):
     return cmd, round(total_s, 2)
 
 
+def _render_trailer(moment_id, edl, items, music_path, out_path, W, H, fps,
+                    font_path, loop):
+    """Render a movie-trailer EDL produced by the LLM director.
+
+    `items` is the list of (Photo, media_type, abs_path) available to the
+    director; scene "source" ids reference Photo.id. Title cards render as
+    text over black. Hard cuts in the climax, slow-mo peaks, consistent grade.
+    """
+    id_map = {it.id: (mt, pth) for it, mt, pth in items}
+    acts = edl.get("acts", [])
+    grade = edl.get("grade", {}) or {}
+    music_cfg = edl.get("music", {}) or {}
+
+    # Flatten into a scene list
+    scenes = []  # dicts with kind + data
+    for act in acts:
+        act_name = act.get("name", "")
+        for sc in act.get("scenes", []):
+            if sc.get("type") == "title":
+                scenes.append({"kind": "title", "text": sc.get("text", ""),
+                               "dur": float(act.get("duration_s", 2.5)),
+                               "act": act_name})
+            else:
+                src_id = sc.get("source")
+                entry = id_map.get(src_id)
+                if not entry:
+                    continue
+                mt, pth = entry
+                scenes.append({"kind": "media", "mt": mt, "path": pth,
+                               "start": float(sc.get("start", 0)),
+                               "dur": float(sc.get("duration_s", 2.0)),
+                               "transition": sc.get("transition", "fade"),
+                               "slow_mo": bool(sc.get("slow_mo", False)),
+                               "act": act_name})
+
+    if not scenes:
+        raise RuntimeError("EDL has no usable scenes")
+
+    cmd = ["ffmpeg", "-y"]
+    # Inputs: one per media scene (trimmed/looped), plus music
+    media_inputs = []
+    for i, sc in enumerate(scenes):
+        if sc["kind"] == "media":
+            if sc["mt"] == "image":
+                cmd += ["-loop", "1", "-t", f"{sc['dur']:.2f}", "-i", sc["path"]]
+            else:
+                cmd += ["-ss", f"{sc['start']:.2f}", "-t", f"{sc['dur']:.2f}",
+                        "-i", sc["path"]]
+            media_inputs.append(i)
+    music_idx = None
+    if music_path:
+        cmd += ["-i", music_path]
+        music_idx = len(scenes)
+
+    W_, H_ = str(W), str(H)
+    filter_parts = []
+    video_labels = []
+    mi = 0
+    for i, sc in enumerate(scenes):
+        if sc["kind"] == "title":
+            # Title card: black background + centered text
+            esc = _drawtext_escape(sc["text"])
+            fs = max(40, H // 12)
+            filter_parts.append(
+                f"color=c=black:s={W_}x{H_}:d={sc['dur']:.2f}:r={fps},"
+                f"drawtext=fontfile='{font_path}':text='{esc}':fontsize={fs}:"
+                f"fontcolor=white:shadowcolor=black@0.6:shadowx=2:shadowy=2:"
+                f"x=(w-text_w)/2:y=(h-text_h)/2,format=yuv420p[v{i}]"
+            )
+            video_labels.append(f"[v{i}]")
+        else:
+            inp = f"[{mi}:v]"
+            mi += 1
+            base = (f"{inp}scale={W_}:{H_}:force_original_aspect_ratio=increase,"
+                    f"crop={W_}:{H_},setsar=1,fps={fps},format=yuv420p")
+            if sc["mt"] == "image":
+                inc = 0.10 / max(1.0, sc["dur"] * fps)
+                filter_parts.append(
+                    f"{base},zoompan=z='min(zoom+{inc:.8f},1.10)':"
+                    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
+                    f"s={W_}x{H_}:fps={fps}[v{i}]"
+                )
+            else:
+                if sc["slow_mo"]:
+                    base = base.replace(",format=yuv420p", "") + ",setpts=2.0*PTS"
+                filter_parts.append(f"{base}[v{i}]")
+            video_labels.append(f"[v{i}]")
+
+    # Chain with xfade where transitions are soft; hard_cut = concat
+    # Simplification: use xfade for everything except hard_cut (which we
+    # approximate with a 0.0s xfade == cut).
+    if len(video_labels) > 1:
+        prev = video_labels[0]
+        offset = 0.0
+        for i in range(1, len(video_labels)):
+            sc = scenes[i]
+            tr = sc.get("transition", "fade")
+            tr_map = {"hard_cut": "fade"}
+            tr = tr_map.get(tr, tr)
+            dur = XFADE_S if tr != "hard_cut" else 0.0
+            offset += scenes[i - 1].get("dur", 2.0) - dur
+            out_label = f"vx{i}" if i < len(video_labels) - 1 else "vout"
+            filter_parts.append(
+                f"{prev}{video_labels[i]}xfade=transition={tr}:duration={max(0.01, dur)}:"
+                f"offset={max(0.0, offset):.2f}[{out_label}]"
+            )
+            prev = f"[{out_label}]"
+        final_video = "[vout]"
+        total_s = offset + scenes[-1].get("dur", 2.0)
+    else:
+        final_video = video_labels[0]
+        total_s = scenes[0].get("dur", 2.0)
+
+    # Consistent trailer grade
+    contrast = float(grade.get("contrast", 1.08))
+    saturation = float(grade.get("saturation", 0.97))
+    filter_parts.append(f"{final_video}eq=contrast={contrast}:saturation={saturation}[vg]")
+    final_video = "[vg]"
+
+    # Final fade-out
+    fade_out_start = max(0.5, total_s - 1.2)
+    filter_parts.append(f"{final_video}fade=t=out:st={fade_out_start:.2f}:d=1.2[vfade]")
+    final_video = "[vfade]"
+
+    audio_label = None
+    if music_idx is not None:
+        fade_start = max(0.5, total_s - float(music_cfg.get("fade_out_s", 3)))
+        filter_parts.append(
+            f"[{music_idx}:a]atrim=0:{total_s:.2f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={float(music_cfg.get('fade_in_s', 1.5))},"
+            f"afade=t=out:st={fade_start:.2f}:d=3,"
+            f"aformat=sample_rates=44100:channel_layouts=stereo[music]"
+        )
+        audio_label = "[music]"
+
+    cmd += ["-filter_complex", ";".join(filter_parts), "-map", final_video]
+    if audio_label:
+        cmd += ["-map", audio_label]
+    cmd += [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "192k",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-t", f"{total_s:.2f}",
+        out_path,
+    ]
+
+    err_file = out_path + ".log"
+    with open(err_file, "w") as ef:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=ef)
+        start = time.time()
+        last_pct = -1
+        while proc.poll() is None:
+            try:
+                pct = None
+                with open(err_file, "r", errors="replace") as ef2:
+                    ef2.seek(max(0, os.path.getsize(err_file) - 4096))
+                    tail = ef2.read()
+                m = re.search(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", tail)
+                if m:
+                    elapsed = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                    if total_s > 0:
+                        pct = max(1, min(99, int((elapsed / total_s) * 100)))
+                if pct is None:
+                    pct = min(99, int(((time.time() - start) / max(1.0, total_s)) * 100))
+                if pct != last_pct:
+                    last_pct = pct
+                    asyncio.run_coroutine_threadsafe(_update_progress(moment_id, pct), loop)
+            except Exception:
+                pass
+            time.sleep(PROGRESS_INTERVAL)
+        rc = proc.returncode
+    try:
+        if rc != 0:
+            with open(err_file, "r", errors="replace") as ef:
+                tail = ef.read()[-2000:]
+            raise RuntimeError(f"ffmpeg trailer exit {rc}: {tail}")
+    finally:
+        try:
+            os.remove(err_file)
+        except OSError:
+            pass
+
+
 def _sync_render(moments_id: int, entries, music_path, out_path, W, H, fps,
                  title, font_path, loop, moment_id_ref):
     """Synchronous ffmpeg render with progress polling (runs in thread pool)."""
@@ -392,6 +576,30 @@ async def background_render_moment(moment_id: int):
                     moment.error_message = "Niciun media gasit pentru moment"
                     await db.commit()
                     return
+
+                # Movie-trailer mode: the LLM (movie-maker rules) cuts an EDL
+                # from the library and the renderer follows it act by act.
+                style = config.get("style", "")
+                if style == "trailer":
+                    edl = direct_trailer(items, title=title,
+                                         duration_s=duration_s,
+                                         vertical=vertical)
+                    if edl:
+                        _render_trailer(moment_id, edl, items, music_path, out_path,
+                                        W, H, fps, font_path, loop)
+                        async with async_session() as db:
+                            result = await db.execute(
+                                select(Moment).where(Moment.id == moment_id))
+                            moment = result.scalar_one_or_none()
+                            if moment:
+                                moment.output_path = os.path.join(
+                                    MOMENTS_SUBDIR, f"moment_{moment_id}.mp4")
+                                moment.status = "done"
+                                moment.progress = 100
+                                await db.commit()
+                        logger.info(f"Moment {moment_id}: trailer rendered")
+                        return
+                    # LLM unavailable -> fall through to the normal montage
 
                 # Optional LLM action analysis (Qwen4 on the local Mac):
                 # only video clips are analyzed, and only when requested.
