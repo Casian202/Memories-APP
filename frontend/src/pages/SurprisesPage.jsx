@@ -387,7 +387,7 @@ function SurpriseCard({ surprise, index }) {
                 {!surprise.message && !surprise.content_path && (
                   <div className="text-center py-4">
                     <Heart className="w-10 h-10 mx-auto mb-2" style={{ color: 'var(--color-primary)' }} />
-                    <p className="text-text">O surpriză plină de dragoste! 💕</p>
+                    <p className="text-text">O surpriză plină de dragoste!</p>
                   </div>
                 )}
 

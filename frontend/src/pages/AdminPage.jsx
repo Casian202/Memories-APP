@@ -558,7 +558,7 @@ function ThemeCard({ theme, isExpanded, onToggleExpand, onActivate, isActivating
 
               {/* Tip */}
               <p className="text-xs text-gray-400 italic">
-                💡 Recomandare: folosește imagini de min. 1920×1080px pentru cel mai bun efect pe desktop.
+                Recomandare: folosește imagini de min. 1920×1080px pentru cel mai bun efect pe desktop.
               </p>
             </div>
           </motion.div>

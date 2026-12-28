@@ -184,7 +184,7 @@ export default function DashboardPage() {
         <StatCard icon={Calendar} label="Evenimente" value={allEventsData?.total || 0} loading={eventsLoading} />
         <StatCard icon={Gift} label="Surprize" value={receivedSurprises?.length || 0} loading={false} />
         <StatCard icon={Heart} label="Motivații" value={receivedMotivations?.length || 0} loading={false} />
-        <StatCard icon={Users} label="Partener" value="Activ" loading={false} />
+        <StatCard icon={Users} label="Partener" value={relationship?.partner_name || "-"} loading={relLoading} />
       </div>
 
       {/* Upcoming Events */}

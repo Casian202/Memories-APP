@@ -329,7 +329,7 @@ function ComingSoonTeaser({ page }) {
         transition={{ delay: 0.5 }}
         className="text-gray-500 mb-8 max-w-md"
       >
-        Ai răbdare, o surpriză frumoasă te așteaptă! ✨
+        Ai răbdare, o surpriză frumoasă te așteaptă!
       </motion.p>
 
       {/* Countdown card */}
@@ -361,7 +361,7 @@ function ComingSoonTeaser({ page }) {
               <Sparkles className="w-12 h-12 mx-auto mb-3" style={{ color: 'var(--color-primary)' }} />
             </motion.div>
             <div className="text-lg font-bold text-text">
-              Se dezvăluie astăzi! ✨
+              Se dezvăluie astăzi!
             </div>
           </>
         )}
@@ -441,7 +441,7 @@ function CountdownBanner({ revealDate }) {
           </span>
         )}
         {daysLeft <= 0 && daysLeft > -1 && (
-          <span className="ml-1 text-primary font-bold animate-pulse"> — Astăzi! ✨</span>
+          <span className="ml-1 text-primary font-bold animate-pulse"> — Astăzi!</span>
         )}
       </span>
     </motion.div>
@@ -894,7 +894,7 @@ function RouteMap({ page, adminClickMode = false, onMapClick }) {
             >
               💍
             </motion.div>
-            <h2 className="text-2xl font-bold text-text mb-2">Ai ajuns! ✨</h2>
+            <h2 className="text-2xl font-bold text-text mb-2">Ai ajuns!</h2>
             <p className="text-gray-500 mb-6">Ai urmat toate punctele rutei. Momentul magic te așteaptă!</p>
             <button onClick={handleReset} className="btn btn-ghost text-xs text-gray-400 flex items-center gap-1 mx-auto">
               <RotateCcw className="w-3.5 h-3.5" /> Resetează ruta
@@ -987,7 +987,7 @@ function RouteMap({ page, adminClickMode = false, onMapClick }) {
                     exit={{ opacity: 0 }}
                     className="flex items-center gap-2"
                   >
-                    <CheckCircle className="w-5 h-5" /> Confirmat! ✨
+                    <CheckCircle className="w-5 h-5" /> Confirmat!
                   </motion.span>
                 ) : (
                   <motion.span key="ready" className="flex items-center gap-2">
@@ -1534,7 +1534,7 @@ function AdminPanel({ page }) {
             value={mapMessage}
             onChange={(e) => setMapMessage(e.target.value)}
             className="input min-h-[60px]"
-            placeholder="Un mesaj special care apare deasupra hărții... ✨"
+            placeholder="Un mesaj special care apare deasupra hărții..."
             rows={2}
           />
         </div>
@@ -1547,7 +1547,7 @@ function AdminPanel({ page }) {
             value={mapDestName}
             onChange={(e) => setMapDestName(e.target.value)}
             className="input"
-            placeholder="Numele locului magic (ex: Locul magic ✨)"
+            placeholder="Numele locului magic"
           />
           <div className="grid grid-cols-2 gap-2">
             <input
