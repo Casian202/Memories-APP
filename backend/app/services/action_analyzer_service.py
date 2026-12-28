@@ -86,7 +86,9 @@ def _call_llm(messages, max_tokens=1500):
     )
     with urllib.request.urlopen(req, timeout=FRAME_TIMEOUT_S) as resp:
         data = json.loads(resp.read().decode())
-    return data["choices"][0]["message"]["content"]
+    msg = data["choices"][0]["message"]
+    text = msg.get("content") or msg.get("reasoning_content") or ""
+    return text
 
 
 def _parse_json(text: str):

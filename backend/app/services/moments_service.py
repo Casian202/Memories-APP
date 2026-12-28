@@ -326,13 +326,17 @@ def _render_trailer(moment_id, edl, items, music_path, out_path, W, H, fps,
             if sc["mt"] == "image":
                 cmd += ["-loop", "1", "-t", f"{sc['dur']:.2f}", "-i", sc["path"]]
             else:
-                cmd += ["-ss", f"{sc['start']:.2f}", "-t", f"{sc['dur']:.2f}",
+                # slow-mo doubles the playback time: read 2x the source span
+                # so setpts=2.0*PTS yields exactly the scene duration.
+                span = sc["dur"] * (2.0 if sc.get("slow_mo") else 1.0)
+                cmd += ["-ss", f"{sc['start']:.2f}", "-t", f"{span:.2f}",
                         "-i", sc["path"]]
             media_inputs.append(i)
-    music_idx = None
+    # Music is appended after all media inputs; its index equals the number
+    # of media inputs (title cards do not consume an input stream).
+    music_idx = len(media_inputs) if music_path else None
     if music_path:
         cmd += ["-i", music_path]
-        music_idx = len(scenes)
 
     W_, H_ = str(W), str(H)
     filter_parts = []
@@ -577,6 +581,15 @@ async def background_render_moment(moment_id: int):
                     await db.commit()
                     return
 
+                # Resolve render targets up front (used by both the trailer
+                # path and the classic montage path below).
+                W, H = (1080, 1920) if vertical else (1920, 1080)
+                fps = 30
+                font_path = _find_font()
+                moments_dir = os.path.join(settings.UPLOAD_DIR, MOMENTS_SUBDIR)
+                os.makedirs(moments_dir, exist_ok=True)
+                out_path = os.path.join(moments_dir, f"moment_{moment_id}.mp4")
+
                 # Movie-trailer mode: the LLM (movie-maker rules) cuts an EDL
                 # from the library and the renderer follows it act by act.
                 style = config.get("style", "")
@@ -622,13 +635,6 @@ async def background_render_moment(moment_id: int):
                 moment.error_message = None
                 await db.commit()
 
-            W, H = (1080, 1920) if vertical else (1920, 1080)
-            fps = 30
-            font_path = _find_font()
-
-            moments_dir = os.path.join(settings.UPLOAD_DIR, MOMENTS_SUBDIR)
-            os.makedirs(moments_dir, exist_ok=True)
-            out_path = os.path.join(moments_dir, f"moment_{moment_id}.mp4")
 
             await loop.run_in_executor(
                 None, _sync_render, moment_id, entries, music_path, out_path,

@@ -70,10 +70,13 @@ Return ONLY a JSON object, no prose, with this schema:
   "grade": {"contrast": 1.10, "saturation": 0.96, "climax_boost": 1.02},
   "music": {"fade_in_s": 1.5, "fade_out_s": 3}
 }
-Every scene "source" must be one of the provided source ids."""
+Every scene "source" must be one of the provided source ids.
+
+IMPORTANT: think briefly, then output ONLY the final JSON object. Do not
+write any explanation, analysis or prose outside the JSON."""
 
 
-def _call_llm(messages, max_tokens=3000):
+def _call_llm(messages, max_tokens=9000):
     body = json.dumps({
         "model": LLM_MODEL,
         "messages": messages,
@@ -90,7 +93,11 @@ def _call_llm(messages, max_tokens=3000):
     )
     with urllib.request.urlopen(req, timeout=DIRECTOR_TIMEOUT_S) as resp:
         data = json.loads(resp.read().decode())
-    return data["choices"][0]["message"]["content"]
+    msg = data["choices"][0]["message"]
+    # Qwen4 reasoning models may put the answer in reasoning_content instead
+    # of content (oMLX); accept either, preferring content when present.
+    text = msg.get("content") or msg.get("reasoning_content") or ""
+    return text
 
 
 def _parse_json(text: str):
