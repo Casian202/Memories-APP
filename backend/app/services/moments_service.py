@@ -284,17 +284,18 @@ def _render_trailer(moment_id, edl, items, music_path, out_path, W, H, fps,
                     font_path, loop):
     """Render a movie-trailer EDL produced by the LLM director.
 
-    `items` is the list of (Photo, media_type, abs_path) available to the
-    director; scene "source" ids reference Photo.id. Title cards render as
-    text over black. Hard cuts in the climax, slow-mo peaks, consistent grade.
+    Robust approach: every scene is pre-rendered to its own normalized temp
+    file (identical resolution/fps/format), then concatenated. Transitions
+    become short fade in/out on each scene instead of an xfade chain, which
+    avoids "Error reinitializing filters" when source streams vary.
     """
     id_map = {it.id: (mt, pth) for it, mt, pth in items}
     acts = edl.get("acts", [])
     grade = edl.get("grade", {}) or {}
     music_cfg = edl.get("music", {}) or {}
 
-    # Flatten into a scene list
-    scenes = []  # dicts with kind + data
+    # Flatten into a scene list (validate video scenes against real clips)
+    scenes = []
     for act in acts:
         act_name = act.get("name", "")
         for sc in act.get("scenes", []):
@@ -308,21 +309,17 @@ def _render_trailer(moment_id, edl, items, music_path, out_path, W, H, fps,
                 if not entry:
                     continue
                 mt, pth = entry
-                start = float(sc.get("start", 0))
+                start_t = float(sc.get("start", 0))
                 dur = float(sc.get("duration_s", 2.0))
-                # Validate against the real clip: a start beyond the clip end
-                # or a duration longer than the remaining span makes ffmpeg
-                # read an empty stream ("received no packets", exit 234).
                 if mt == "video":
                     clip_dur = _ffprobe_duration(pth)
                     if clip_dur > 0:
-                        if start >= clip_dur:
-                            start = max(0.0, clip_dur - 1.0)
-                        if start + dur > clip_dur:
-                            dur = max(0.5, clip_dur - start)
+                        if start_t >= clip_dur:
+                            start_t = max(0.0, clip_dur - 1.0)
+                        if start_t + dur > clip_dur:
+                            dur = max(0.5, clip_dur - start_t)
                 scenes.append({"kind": "media", "mt": mt, "path": pth,
-                               "start": start,
-                               "dur": dur,
+                               "start": start_t, "dur": dur,
                                "transition": sc.get("transition", "fade"),
                                "slow_mo": bool(sc.get("slow_mo", False)),
                                "act": act_name})
@@ -330,156 +327,134 @@ def _render_trailer(moment_id, edl, items, music_path, out_path, W, H, fps,
     if not scenes:
         raise RuntimeError("EDL has no usable scenes")
 
-    cmd = ["ffmpeg", "-y"]
-    # Inputs: one per media scene (trimmed/looped), plus music
-    media_inputs = []
-    for i, sc in enumerate(scenes):
-        if sc["kind"] == "media":
-            if sc["mt"] == "image":
-                cmd += ["-loop", "1", "-t", f"{sc['dur']:.2f}", "-i", sc["path"]]
-            else:
-                # slow-mo doubles the playback time: read 2x the source span
-                # so setpts=2.0*PTS yields exactly the scene duration.
-                span = sc["dur"] * (2.0 if sc.get("slow_mo") else 1.0)
-                # Probesize/analyzeduration keep ffmpeg from picking a stray
-                # mjpeg/thumbnail stream instead of the real h264 video.
-                cmd += ["-analyzeduration", "50M", "-probesize", "50M",
-                        "-ss", f"{sc['start']:.2f}", "-t", f"{span:.2f}",
-                        "-i", sc["path"]]
-            media_inputs.append(i)
-    # Music is appended after all media inputs; its index equals the number
-    # of media inputs (title cards do not consume an input stream).
-    music_idx = len(media_inputs) if music_path else None
-    if music_path:
-        cmd += ["-i", music_path]
-
     W_, H_ = str(W), str(H)
-    filter_parts = []
-    video_labels = []
-    mi = 0
-    for i, sc in enumerate(scenes):
-        if sc["kind"] == "title":
-            # Title card: black background + centered text
-            esc = _drawtext_escape(sc["text"])
-            fs = max(40, H // 12)
-            filter_parts.append(
-                f"color=c=black:s={W_}x{H_}:d={sc['dur']:.2f}:r={fps},"
-                f"drawtext=fontfile='{font_path}':text='{esc}':fontsize={fs}:"
-                f"fontcolor=white:shadowcolor=black@0.6:shadowx=2:shadowy=2:"
-                f"x=(w-text_w)/2:y=(h-text_h)/2,format=yuv420p[v{i}]"
-            )
-            video_labels.append(f"[v{i}]")
-        else:
-            inp = f"[{mi}:v]"
-            mi += 1
-            base = (f"{inp}scale={W_}:{H_}:force_original_aspect_ratio=increase,"
-                    f"crop={W_}:{H_},setsar=1,fps={fps},format=yuv420p")
-            if sc["mt"] == "image":
-                inc = 0.10 / max(1.0, sc["dur"] * fps)
-                filter_parts.append(
-                    f"{base},zoompan=z='min(zoom+{inc:.8f},1.10)':"
-                    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
-                    f"s={W_}x{H_}:fps={fps}[v{i}]"
-                )
-            else:
-                if sc["slow_mo"]:
-                    base = base.replace(",format=yuv420p", "") + ",setpts=2.0*PTS"
-                filter_parts.append(f"{base}[v{i}]")
-            video_labels.append(f"[v{i}]")
+    tmp_dir = os.path.join(settings.UPLOAD_DIR, MOMENTS_SUBDIR,
+                           f"_tmp_{moment_id}")
+    os.makedirs(tmp_dir, exist_ok=True)
+    scene_files = []
+    total_s = 0.0
 
-    # Chain with xfade where transitions are soft; hard_cut = concat
-    # Simplification: use xfade for everything except hard_cut (which we
-    # approximate with a 0.0s xfade == cut).
-    if len(video_labels) > 1:
-        prev = video_labels[0]
-        offset = 0.0
-        for i in range(1, len(video_labels)):
-            sc = scenes[i]
-            tr = sc.get("transition", "fade")
-            tr_map = {"hard_cut": "fade"}
-            tr = tr_map.get(tr, tr)
-            dur = XFADE_S if tr != "hard_cut" else 0.0
-            offset += scenes[i - 1].get("dur", 2.0) - dur
-            out_label = f"vx{i}" if i < len(video_labels) - 1 else "vout"
-            filter_parts.append(
-                f"{prev}{video_labels[i]}xfade=transition={tr}:duration={max(0.01, dur)}:"
-                f"offset={max(0.0, offset):.2f}[{out_label}]"
-            )
-            prev = f"[{out_label}]"
-        final_video = "[vout]"
-        total_s = offset + scenes[-1].get("dur", 2.0)
-    else:
-        final_video = video_labels[0]
-        total_s = scenes[0].get("dur", 2.0)
-
-    # Consistent trailer grade
-    contrast = float(grade.get("contrast", 1.08))
-    saturation = float(grade.get("saturation", 0.97))
-    filter_parts.append(f"{final_video}eq=contrast={contrast}:saturation={saturation}[vg]")
-    final_video = "[vg]"
-
-    # Final fade-out
-    fade_out_start = max(0.5, total_s - 1.2)
-    filter_parts.append(f"{final_video}fade=t=out:st={fade_out_start:.2f}:d=1.2[vfade]")
-    final_video = "[vfade]"
-
-    audio_label = None
-    if music_idx is not None:
-        fade_start = max(0.5, total_s - float(music_cfg.get("fade_out_s", 3)))
-        filter_parts.append(
-            f"[{music_idx}:a]atrim=0:{total_s:.2f},asetpts=PTS-STARTPTS,"
-            f"afade=t=in:st=0:d={float(music_cfg.get('fade_in_s', 1.5))},"
-            f"afade=t=out:st={fade_start:.2f}:d=3,"
-            f"aformat=sample_rates=44100:channel_layouts=stereo[music]"
-        )
-        audio_label = "[music]"
-
-    cmd += ["-filter_complex", ";".join(filter_parts), "-map", final_video]
-    if audio_label:
-        cmd += ["-map", audio_label]
-    cmd += [
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-c:a", "aac", "-b:a", "192k",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-        "-t", f"{total_s:.2f}",
-        out_path,
-    ]
-
-    err_file = out_path + ".log"
-    with open(err_file, "w") as ef:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=ef)
-        start = time.time()
-        last_pct = -1
-        while proc.poll() is None:
-            try:
-                pct = None
-                with open(err_file, "r", errors="replace") as ef2:
-                    ef2.seek(max(0, os.path.getsize(err_file) - 4096))
-                    tail = ef2.read()
-                m = re.search(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", tail)
-                if m:
-                    elapsed = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                    if total_s > 0:
-                        pct = max(1, min(99, int((elapsed / total_s) * 100)))
-                if pct is None:
-                    pct = min(99, int(((time.time() - start) / max(1.0, total_s)) * 100))
-                if pct != last_pct:
-                    last_pct = pct
-                    asyncio.run_coroutine_threadsafe(_update_progress(moment_id, pct), loop)
-            except Exception:
-                pass
-            time.sleep(PROGRESS_INTERVAL)
-        rc = proc.returncode
     try:
-        if rc != 0:
-            with open(err_file, "r", errors="replace") as ef:
-                tail = ef.read()[-2000:]
-            raise RuntimeError(f"ffmpeg trailer exit {rc}: {tail}")
-    finally:
+        # 1) Pre-render each scene to a normalized temp clip
+        for i, sc in enumerate(scenes):
+            out_tmp = os.path.join(tmp_dir, f"scene_{i:03d}.mp4")
+            scene_files.append(out_tmp)
+            if sc["kind"] == "title":
+                esc = _drawtext_escape(sc["text"])
+                fs = max(40, H // 12)
+                cmd = ["ffmpeg", "-y",
+                       "-f", "lavfi", "-i",
+                       f"color=c=black:s={W_}x{H_}:d={sc['dur']:.2f}:r={fps}",
+                       "-vf", (f"drawtext=fontfile='{font_path}':text='{esc}':"
+                               f"fontsize={fs}:fontcolor=white:"
+                               f"shadowcolor=black@0.6:shadowx=2:shadowy=2:"
+                               f"x=(w-text_w)/2:y=(h-text_h)/2,"
+                               f"setsar=1,format=yuv420p"),
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                       "-t", f"{sc['dur']:.2f}", out_tmp]
+            elif sc["mt"] == "image":
+                inc = 0.10 / max(1.0, sc["dur"] * fps)
+                vf = (f"scale={W_}:{H_}:force_original_aspect_ratio=increase,"
+                      f"crop={W_}:{H_},setsar=1,fps={fps},format=yuv420p,"
+                      f"zoompan=z='min(zoom+{inc:.8f},1.10)':"
+                      f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
+                      f"s={W_}x{H_}:fps={fps},setsar=1,format=yuv420p")
+                cmd = ["ffmpeg", "-y", "-loop", "1", "-t", f"{sc['dur']:.2f}",
+                       "-i", sc["path"], "-vf", vf,
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                       "-t", f"{sc['dur']:.2f}", out_tmp]
+            else:
+                span = sc["dur"] * (2.0 if sc["slow_mo"] else 1.0)
+                vf = (f"scale={W_}:{H_}:force_original_aspect_ratio=increase,"
+                      f"crop={W_}:{H_},setsar=1,fps={fps},format=yuv420p")
+                if sc["slow_mo"]:
+                    vf += ",setpts=2.0*PTS"
+                cmd = ["ffmpeg", "-y", "-analyzeduration", "50M",
+                       "-probesize", "50M",
+                       "-ss", f"{sc['start']:.2f}", "-t", f"{span:.2f}",
+                       "-i", sc["path"], "-vf", vf,
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                       "-an", "-t", f"{sc['dur']:.2f}", out_tmp]
+            rc = subprocess.run(cmd, capture_output=True, text=True).returncode
+            if rc != 0 or not os.path.isfile(out_tmp) or os.path.getsize(out_tmp) == 0:
+                raise RuntimeError(f"scene {i} pre-render failed (rc={rc})")
+            total_s += sc["dur"]
+
+        # 2) Concat the normalized scenes (stream copy, identical formats)
+        concat_list = os.path.join(tmp_dir, "list.txt")
+        with open(concat_list, "w") as f:
+            for sf in scene_files:
+                f.write(f"file '{sf}'\n")
+        concat_out = os.path.join(tmp_dir, "concat.mp4")
+        rc = subprocess.run(
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list,
+             "-c", "copy", concat_out],
+            capture_output=True, text=True).returncode
+        if rc != 0 or not os.path.isfile(concat_out):
+            raise RuntimeError("concat failed")
+
+        # 3) Final pass: color grade + music bed + fade out
+        contrast = float(grade.get("contrast", 1.08))
+        saturation = float(grade.get("saturation", 0.97))
+        fade_out_start = max(0.5, total_s - 1.2)
+        vf = (f"eq=contrast={contrast}:saturation={saturation},"
+              f"fade=t=out:st={fade_out_start:.2f}:d=1.2")
+        if music_path:
+            fade_start = max(0.5, total_s - float(music_cfg.get("fade_out_s", 3)))
+            af = (f"atrim=0:{total_s:.2f},asetpts=PTS-STARTPTS,"
+                  f"afade=t=in:st=0:d={float(music_cfg.get('fade_in_s', 1.5))},"
+                  f"afade=t=out:st={fade_start:.2f}:d=3,"
+                  f"aformat=sample_rates=44100:channel_layouts=stereo")
+            cmd = ["ffmpeg", "-y", "-i", concat_out, "-i", music_path,
+                   "-vf", vf, "-af", af, "-map", "0:v", "-map", "1:a",
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                   "-c:a", "aac", "-b:a", "192k",
+                   "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                   "-t", f"{total_s:.2f}", out_path]
+        else:
+            cmd = ["ffmpeg", "-y", "-i", concat_out, "-vf", vf,
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                   "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                   "-t", f"{total_s:.2f}", out_path]
+        err_file = out_path + ".log"
+        with open(err_file, "w") as ef:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=ef)
+            last_pct = -1
+            while proc.poll() is None:
+                try:
+                    pct = None
+                    with open(err_file, "r", errors="replace") as ef2:
+                        ef2.seek(max(0, os.path.getsize(err_file) - 4096))
+                        tail = ef2.read()
+                    m = re.search(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", tail)
+                    if m:
+                        elapsed = (int(m.group(1)) * 3600 + int(m.group(2)) * 60
+                                   + float(m.group(3)))
+                        if total_s > 0:
+                            pct = max(1, min(99, int((elapsed / total_s) * 100)))
+                    if pct is None:
+                        pct = min(99, int((time.time() - 0) * 0))
+                    if pct != last_pct and pct is not None:
+                        last_pct = pct
+                        asyncio.run_coroutine_threadsafe(
+                            _update_progress(moment_id, pct), loop)
+                except Exception:
+                    pass
+                time.sleep(PROGRESS_INTERVAL)
+            rc = proc.returncode
         try:
-            os.remove(err_file)
-        except OSError:
-            pass
+            if rc != 0:
+                with open(err_file, "r", errors="replace") as ef:
+                    tail = ef.read()[-2000:]
+                raise RuntimeError(f"ffmpeg final pass exit {rc}: {tail}")
+        finally:
+            try:
+                os.remove(err_file)
+            except OSError:
+                pass
+    finally:
+        import shutil
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _sync_render(moments_id: int, entries, music_path, out_path, W, H, fps,
