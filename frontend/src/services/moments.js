@@ -11,6 +11,13 @@ export const createMoment = (payload) =>
 
 export const deleteMoment = (id) => api.delete(`/moments/${id}`)
 
+export const listTrash = () => api.get('/moments/trash').then(r => r.data)
+
+export const restoreMoment = (id) =>
+  api.post(`/moments/${id}/restore`).then(r => r.data)
+
+export const purgeMoment = (id) => api.delete(`/moments/${id}/purge`)
+
 export const analyzeClip = (photoId) =>
   api.get('/moments/analyze', { params: { photo_id: photoId } }).then(r => r.data)
 

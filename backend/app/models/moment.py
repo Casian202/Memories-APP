@@ -23,6 +23,7 @@ class Moment(Base):
     error_message = Column(Text, nullable=True)
     created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+    deleted_at = Column(DateTime, nullable=True)  # soft delete: trash, not destroyed
 
     # Relationships
     event = relationship("Event", foreign_keys=[event_id])

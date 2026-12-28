@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { Clapperboard, Film, Music, Plus, Search, Trash2, X } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { listMoments, createMoment, deleteMoment, downloadMomentBlob } from '../services/moments'
+import { listMoments, createMoment, deleteMoment, downloadMomentBlob, listTrash, restoreMoment, purgeMoment } from '../services/moments'
 import { listMusic, searchMusic, fetchMusic } from '../services/music'
 import api from '../services/api'
 
@@ -55,10 +55,12 @@ export default function MomentsPage() {
 
   // Video playback (blob URLs, since the download endpoint needs auth)
   const [videoUrls, setVideoUrls] = useState({})
+  const [trash, setTrash] = useState([])
+  const [showTrash, setShowTrash] = useState(false)
 
   const load = async () => {
     try {
-      const [m, e, t] = await Promise.all([
+      const [m, e, t, tr] = await Promise.all([
         listMoments(),
         api.get('/events').then(r => {
           const d = r.data
@@ -66,10 +68,12 @@ export default function MomentsPage() {
           return Array.isArray(d) ? d : (d?.events ?? [])
         }),
         listMusic(),
+        listTrash().catch(() => []),
       ])
       setMoments(Array.isArray(m) ? m : [])
       setEvents(Array.isArray(e) ? e : [])
       setMusicTracks(Array.isArray(t) ? t : [])
+      setTrash(Array.isArray(tr) ? tr : [])
     } catch {
       toast.error('Nu am putut incarca momentele')
     } finally {
@@ -162,13 +166,34 @@ export default function MomentsPage() {
   }
 
   const handleDelete = async (id) => {
-    if (!window.confirm('Stergi acest moment?')) return
+    if (!window.confirm('Mută momentul în Coș? (îl poți readuce oricând)')) return
     try {
       await deleteMoment(id)
-      setMoments(prev => prev.filter(m => m.id !== id))
-      toast.success('Moment stears')
+      await load()
+      toast.success('Moment mutat în Coș')
     } catch {
-      toast.error('Nu am putut sterge')
+      toast.error('Nu am putut muta în Coș')
+    }
+  }
+
+  const handleRestore = async (id) => {
+    try {
+      await restoreMoment(id)
+      await load()
+      toast.success('Moment readus')
+    } catch {
+      toast.error('Nu l-am putut readuce')
+    }
+  }
+
+  const handlePurge = async (id) => {
+    if (!window.confirm('Ștergi DEFINITIV acest moment? Nu poate fi readus.')) return
+    try {
+      await purgeMoment(id)
+      await load()
+      toast.success('Moment șters definitiv')
+    } catch {
+      toast.error('Nu l-am putut șterge')
     }
   }
 
@@ -403,6 +428,40 @@ export default function MomentsPage() {
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {trash.length > 0 && (
+        <div className="mt-8">
+          <button
+            className="btn-ghost flex items-center gap-2 text-sm"
+            onClick={() => setShowTrash(v => !v)}
+          >
+            <Trash2 className="w-4 h-4" />
+            Coș ({trash.length})
+          </button>
+          {showTrash && (
+            <div className="mt-3 space-y-2">
+              {trash.map(m => (
+                <div key={m.id} className="card p-3 flex items-center justify-between">
+                  <div>
+                    <span className="text-sm">{m.title || `Moment #${m.id}`}</span>
+                    <span className="text-xs text-gray-500 ml-2">
+                      {m.created_at ? new Date(m.created_at).toLocaleDateString('ro-RO') : ''}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button className="btn-ghost text-xs" onClick={() => handleRestore(m.id)}>
+                      Readu
+                    </button>
+                    <button className="btn-ghost text-xs text-red-600" onClick={() => handlePurge(m.id)}>
+                      Șterge definitiv
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

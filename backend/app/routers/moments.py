@@ -69,7 +69,9 @@ async def list_moments(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(select(Moment).order_by(Moment.created_at.desc()))
+    result = await db.execute(
+        select(Moment).where(Moment.deleted_at.is_(None))
+        .order_by(Moment.created_at.desc()))
     moments = result.scalars().all()
     return [_moment_dict(m) for m in moments]
 
@@ -155,6 +157,57 @@ async def analyze_clip_endpoint(
         shutil.rmtree(work, ignore_errors=True)
 
 
+@router.get("/moments/trash")
+async def list_trash(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Moments moved to the trash (soft-deleted), newest first."""
+    result = await db.execute(
+        select(Moment).where(Moment.deleted_at.isnot(None))
+        .order_by(Moment.deleted_at.desc()))
+    moments = result.scalars().all()
+    return [_moment_dict(m) for m in moments]
+
+
+@router.post("/moments/{moment_id}/restore", status_code=status.HTTP_200_OK)
+async def restore_moment(
+    moment_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Bring a trashed moment back to the list."""
+    result = await db.execute(select(Moment).where(Moment.id == moment_id))
+    moment = result.scalar_one_or_none()
+    if not moment:
+        raise HTTPException(status_code=404, detail="Moment negasit")
+    moment.deleted_at = None
+    await db.commit()
+    return _moment_dict(moment)
+
+
+@router.delete("/moments/{moment_id}/purge", status_code=status.HTTP_204_NO_CONTENT)
+async def purge_moment(
+    moment_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Permanently destroy a trashed moment and its file (explicit only)."""
+    result = await db.execute(select(Moment).where(Moment.id == moment_id))
+    moment = result.scalar_one_or_none()
+    if not moment:
+        raise HTTPException(status_code=404, detail="Moment negasit")
+    if moment.output_path:
+        try:
+            full_path = os.path.join(settings.UPLOAD_DIR, moment.output_path)
+            if os.path.isfile(full_path):
+                os.remove(full_path)
+        except OSError:
+            logger.warning(f"Could not remove moment file {moment.output_path}")
+    await db.delete(moment)
+    await db.commit()
+
+
 @router.get("/moments/{moment_id}")
 async def get_moment(
     moment_id: int,
@@ -193,16 +246,13 @@ async def delete_moment(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    """Soft delete: the moment moves to the trash (deleted_at set) instead of
+    being destroyed, so a mistaken delete never loses rendered work. The file
+    is kept on disk; it can be restored or purged later."""
     result = await db.execute(select(Moment).where(Moment.id == moment_id))
     moment = result.scalar_one_or_none()
     if not moment:
         raise HTTPException(status_code=404, detail="Moment negasit")
-    if moment.output_path:
-        try:
-            full_path = os.path.join(settings.UPLOAD_DIR, moment.output_path)
-            if os.path.isfile(full_path):
-                os.remove(full_path)
-        except OSError:
-            logger.warning(f"Could not remove moment file {moment.output_path}")
-    await db.delete(moment)
+    from datetime import datetime
+    moment.deleted_at = datetime.utcnow()
     await db.commit()
