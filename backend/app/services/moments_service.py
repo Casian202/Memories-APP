@@ -236,19 +236,30 @@ def _sync_render(moments_id: int, entries, music_path, out_path, W, H, fps,
     cmd, total_s = _build_command(entries, music_path, out_path, W, H, fps,
                                   title, font_path)
     logger.info(f"Moment {moments_id}: running ffmpeg ({total_s}s target)")
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE, text=True)
-    start = time.time()
-    while proc.poll() is None:
+    # stderr goes to a temp file, NOT a pipe: ffmpeg writes continuously and
+    # a full pipe buffer would deadlock the process while we poll for progress.
+    err_file = out_path + ".log"
+    with open(err_file, "w") as ef:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=ef)
+        start = time.time()
+        while proc.poll() is None:
+            try:
+                pct = min(99, int(((time.time() - start) / max(1.0, total_s)) * 100))
+                asyncio.run_coroutine_threadsafe(_update_progress(moment_id_ref, pct), loop)
+            except Exception:
+                pass
+            time.sleep(PROGRESS_INTERVAL)
+        rc = proc.returncode
+    try:
+        if rc != 0:
+            with open(err_file, "r", errors="replace") as ef:
+                tail = ef.read()[-2000:]
+            raise RuntimeError(f"ffmpeg exit {rc}: {tail}")
+    finally:
         try:
-            pct = min(99, int(((time.time() - start) / max(1.0, total_s)) * 100))
-            asyncio.run_coroutine_threadsafe(_update_progress(moment_id_ref, pct), loop)
-        except Exception:
+            os.remove(err_file)
+        except OSError:
             pass
-        time.sleep(PROGRESS_INTERVAL)
-    stderr = proc.stderr.read() if proc.stderr else ""
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg exit {proc.returncode}: {stderr[-2000:]}")
     return total_s
 
 
