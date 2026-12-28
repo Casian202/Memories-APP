@@ -79,10 +79,16 @@ def _drawtext_escape(text: str) -> str:
     return text
 
 
-async def _load_media(db, event_id: int = None):
-    """Photos/videos, chronologically ordered (event date, created_at, filename)."""
+async def _load_media(db, event_id: int = None, event_ids: list = None):
+    """Photos/videos, chronologically ordered (event date, created_at, filename).
+
+    event_ids (list) takes precedence: media from all listed events, merged and
+    re-sorted chronologically. Falls back to a single event_id, or everything.
+    """
     query = select(Photo).where(Photo.media_type.in_(["image", "video"]))
-    if event_id is not None:
+    if event_ids:
+        query = query.where(Photo.event_id.in_(event_ids))
+    elif event_id is not None:
         query = query.where(Photo.event_id == event_id)
     result = await db.execute(query)
     photos = list(result.scalars().all())
@@ -113,9 +119,9 @@ def _select_scene_durations(items, target_s):
 
 
 async def get_moment_preview(db, event_id: int = None, duration_s: float = 30.0,
-                             mode: str = "mixed"):
+                             mode: str = "mixed", event_ids: list = None):
     """Automatic selection preview (no rendering)."""
-    photos = await _load_media(db, event_id)
+    photos = await _load_media(db, event_id, event_ids)
     if mode == "photos":
         photos = [p for p in photos if p.media_type == "image"]
     elif mode == "videos":
@@ -289,7 +295,15 @@ async def background_render_moment(moment_id: int):
                         if os.path.isfile(mp):
                             music_path = mp
 
-                photos = await _load_media(db, moment.event_id)
+                event_ids = None
+                if moment.event_ids:
+                    try:
+                        parsed = json.loads(moment.event_ids)
+                        if isinstance(parsed, list) and parsed:
+                            event_ids = [int(x) for x in parsed]
+                    except (ValueError, TypeError):
+                        event_ids = None
+                photos = await _load_media(db, moment.event_id, event_ids)
                 if mode == "photos":
                     photos = [p for p in photos if p.media_type == "image"]
                 elif mode == "videos":

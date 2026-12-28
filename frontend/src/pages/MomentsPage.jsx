@@ -38,7 +38,7 @@ export default function MomentsPage() {
   const [loading, setLoading] = useState(true)
 
   // Form state
-  const [formEventId, setFormEventId] = useState(presetEventId)
+  const [formEventIds, setFormEventIds] = useState(presetEventId ? [Number(presetEventId)] : [])
   const [formTitle, setFormTitle] = useState('')
   const [formMusicId, setFormMusicId] = useState('')
   const [formDuration, setFormDuration] = useState(30)
@@ -135,7 +135,7 @@ export default function MomentsPage() {
     setSubmitting(true)
     try {
       await createMoment({
-        event_id: formEventId ? Number(formEventId) : null,
+        event_ids: formEventIds.length ? formEventIds : null,
         title: formTitle || null,
         music_track_id: formMusicId ? Number(formMusicId) : null,
         duration_s: Number(formDuration),
@@ -199,17 +199,38 @@ export default function MomentsPage() {
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="label">Eveniment (optional)</label>
-                <select
-                  className="input"
-                  value={formEventId}
-                  onChange={e => setFormEventId(e.target.value)}
-                >
-                  <option value="">Toata libraria</option>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="label mb-0">Evenimente (selecteaza unul sau mai multe)</label>
+                  <button
+                    type="button"
+                    className="btn-ghost text-xs"
+                    onClick={() =>
+                      setFormEventIds(formEventIds.length === events.length ? [] : events.map(e => e.id))
+                    }
+                  >
+                    {formEventIds.length === events.length && events.length > 0 ? 'Deselecteaza' : 'Selecteaza toate'}
+                  </button>
+                </div>
+                <div className="input max-h-40 overflow-y-auto space-y-1">
+                  {events.length === 0 && <span className="text-sm text-gray-500">Niciun eveniment</span>}
                   {events.map(ev => (
-                    <option key={ev.id} value={ev.id}>{ev.title}</option>
+                    <label key={ev.id} className="flex items-center gap-2 text-sm cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formEventIds.includes(ev.id)}
+                        onChange={e =>
+                          setFormEventIds(prev =>
+                            e.target.checked ? [...prev, ev.id] : prev.filter(x => x !== ev.id)
+                          )
+                        }
+                      />
+                      {ev.title}
+                    </label>
                   ))}
-                </select>
+                </div>
+                <p className="text-xs text-gray-500 mt-1">
+                  {formEventIds.length === 0 ? 'Niciun eveniment selectat = toata libraria' : `${formEventIds.length} selectat(e) — media se combina cronologic`}
+                </p>
               </div>
               <div>
                 <label className="label">Titlu</label>

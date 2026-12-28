@@ -39,6 +39,7 @@ router = APIRouter()
 class MomentCreate(BaseModel):
     """Body for POST /moments — all fields optional, sensible defaults."""
     event_id: Optional[int] = None
+    event_ids: Optional[list[int]] = None
     title: Optional[str] = None
     music_track_id: Optional[int] = None
     duration_s: float = 30.0
@@ -50,6 +51,7 @@ def _moment_dict(m: Moment) -> dict:
     return {
         "id": m.id,
         "event_id": m.event_id,
+        "event_ids": json.loads(m.event_ids) if m.event_ids else None,
         "title": m.title,
         "config": json.loads(m.config) if m.config else None,
         "status": m.status,
@@ -85,6 +87,7 @@ async def create_moment(
     }
     moment = Moment(
         event_id=body.event_id,
+        event_ids=json.dumps(body.event_ids) if body.event_ids else None,
         title=(body.title or "").strip() or None,
         config=json.dumps(config),
         status="pending",
@@ -103,11 +106,19 @@ async def preview_moment_selection(
     event_id: Optional[int] = None,
     duration_s: float = 30.0,
     mode: str = "mixed",
+    event_ids: Optional[str] = None,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    ids = None
+    if event_ids:
+        try:
+            ids = [int(x) for x in event_ids.split(",") if x.strip()]
+        except ValueError:
+            ids = None
     return await get_moment_preview(db, event_id=event_id,
-                                    duration_s=duration_s, mode=mode)
+                                    duration_s=duration_s, mode=mode,
+                                    event_ids=ids)
 
 
 @router.get("/moments/{moment_id}")
