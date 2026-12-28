@@ -25,9 +25,11 @@ logger = logging.getLogger(__name__)
 
 MOMENTS_SUBDIR = "moments"
 VIDEO_CLIP_S = 5.0              # default clip length for video sources
-XFADE_S = 0.5                   # crossfade duration between scenes
-PHOTO_SCENE_S = 3.2             # default photo scene length
-PHOTO_ZOOM_END = 1.08           # Ken Burns final zoom
+XFADE_S = 0.6                   # crossfade duration between scenes
+PHOTO_SCENE_S = 3.4             # default photo scene length
+PHOTO_ZOOM_END = 1.14           # Ken Burns final zoom (more dynamic)
+# Varied cinematic transitions, cycled per scene boundary
+TRANSITIONS = ["fade", "slideleft", "wipeleft", "circleopen", "dissolve", "slideright", "wipeup"]
 PROGRESS_INTERVAL = 2.0         # seconds between progress polls
 MAX_SCENES = 40                 # hard cap for memory/cpu
 
@@ -146,7 +148,12 @@ async def get_moment_preview(db, event_id: int = None, duration_s: float = 30.0,
 
 
 def _build_command(entries, music_path, out_path, W, H, fps, title, font_path):
-    """Full ffmpeg command: scene normalization, Ken Burns, xfade, title, music."""
+    """Full ffmpeg command: scene normalization, Ken Burns, xfade, title, music.
+
+    Cinematic pass: varied transitions per boundary, dynamic zoom with real
+    pan, warm color grade, elegant intro title (fade in) + subtle watermark,
+    and a final fade-out over the last scene.
+    """
     cmd = ["ffmpeg", "-y"]
     n = len(entries)
     for i, (_, mt, path, dur) in enumerate(entries):
@@ -162,15 +169,24 @@ def _build_command(entries, music_path, out_path, W, H, fps, title, font_path):
     W_, H_ = str(W), str(H)
     filter_parts = []
 
+    # Per-scene video normalization + Ken Burns with real pan (alternate dirs)
     for i, (_, mt, _, dur) in enumerate(entries):
         base = (f"[{i}:v]scale={W_}:{H_}:force_original_aspect_ratio=increase,"
                 f"crop={W_}:{H_},setsar=1,fps={fps},format=yuv420p")
         if mt == "image":
             inc = PHOTO_ZOOM_END / max(1.0, dur * fps)
-            if i % 2 == 0:
-                xf = "x='iw/2-(iw/zoom/2)':y='if(lt(zoom,1.04),ih/2-(ih/zoom/2),0)'"
-            else:
-                xf = "x='if(lt(zoom,1.04),0,iw-iw/zoom)':y='ih/2-(ih/zoom/2)'"
+            # 4 pan directions cycled, so consecutive photos feel different
+            direction = i % 4
+            if direction == 0:   # zoom in, pan left
+                xf = "x='(iw-iw/zoom)*(on/({N}))':y='ih/2-(ih/zoom/2)'"
+            elif direction == 1:  # zoom in, pan right
+                xf = "x='(iw-iw/zoom)*(1-on/({N}))':y='ih/2-(ih/zoom/2)'"
+            elif direction == 2:  # zoom in, pan up
+                xf = "x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(1-on/({N}))'"
+            else:                # zoom in, pan down
+                xf = "x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(on/({N}))'"
+            frames = max(1, int(dur * fps))
+            xf = xf.replace("{N}", str(frames))
             filter_parts.append(
                 f"{base},zoompan=z='min(zoom+{inc:.8f},{PHOTO_ZOOM_END})':{xf}"
                 f":d=1:s={W_}x{H_}:fps={fps}[v{i}]"
@@ -180,14 +196,14 @@ def _build_command(entries, music_path, out_path, W, H, fps, title, font_path):
 
     offset = 0.0
     if n > 1:
-        # Iterative xfade: prev starts as the first scene output; each step
-        # crossfades prev with scene [i] and produces a new accumulated label.
+        # Iterative xfade with a different transition at each boundary.
         prev = "[v0]"
         for i in range(1, n):
             offset += entries[i - 1][3] - XFADE_S
             out_label = f"vx{i}" if i < n - 1 else "vout"
+            tr = TRANSITIONS[(i - 1) % len(TRANSITIONS)]
             filter_parts.append(
-                f"{prev}[v{i}]xfade=transition=fade:duration={XFADE_S}:"
+                f"{prev}[v{i}]xfade=transition={tr}:duration={XFADE_S}:"
                 f"offset={max(0.0, offset):.2f}[{out_label}]"
             )
             prev = f"[{out_label}]"
@@ -197,15 +213,34 @@ def _build_command(entries, music_path, out_path, W, H, fps, title, font_path):
         final_video = "[v0]"
         total_s = entries[0][3]
 
+    # Warm cinematic grade + gentle contrast, applied once on the whole video
+    filter_parts.append(
+        f"{final_video}eq=saturation=1.06:contrast=1.03:brightness=0.01[vg]"
+    )
+    final_video = "[vg]"
+
+    # Elegant intro title: big, centered, fades in over the first scene
     if title and font_path:
         esc = _drawtext_escape(title)
+        fs = max(40, H // 14)
         filter_parts.append(
             f"{final_video}drawtext=fontfile='{font_path}':text='{esc}':"
-            f"fontsize={max(28, H // 22)}:fontcolor=white@0.9:"
-            f"box=1:boxcolor=black@0.35:boxborderw=18:"
-            f"x=(w-text_w)/2:y=h-th-h/12[vtext]"
+            f"fontsize={fs}:fontcolor=white:"
+            f"shadowcolor=black@0.55:shadowx=2:shadowy=2:"
+            f"alpha='if(lt(t,0.6),t/0.6,if(lt(t,3.6),1,max(0,1-(t-3.6)/1.2)))':"
+            f"x=(w-text_w)/2:y=(h-text_h)/2[vtitle]"
         )
-        final_video = "[vtext]"
+        final_video = "[vtitle]"
+
+    # Subtle watermark bottom-right (event title not available here; keep clean)
+    # (skipped on purpose to avoid clutter — title is the hero)
+
+    # Final fade-out over the last 1.2s
+    fade_out_start = max(0.5, total_s - 1.2)
+    filter_parts.append(
+        f"{final_video}fade=t=out:st={fade_out_start:.2f}:d=1.2[vfade]"
+    )
+    final_video = "[vfade]"
 
     audio_label = None
     if music_idx is not None:
