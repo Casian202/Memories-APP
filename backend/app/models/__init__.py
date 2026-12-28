@@ -10,6 +10,7 @@ from app.models.motivation import Motivation
 from app.models.message import DailyMessage
 from app.models.theme import Theme, AppSetting, AuditLog, Session
 from app.models.coming_soon import ComingSoonPage, ComingSoonPhoto, ComingSoonQuote
+from app.models.music import MusicTrack
 
 __all__ = [
     "User",
@@ -27,4 +28,5 @@ __all__ = [
     "ComingSoonPage",
     "ComingSoonPhoto",
     "ComingSoonQuote",
+    "MusicTrack",
 ]
