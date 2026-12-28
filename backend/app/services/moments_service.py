@@ -270,7 +270,7 @@ def _build_command(entries, music_path, out_path, W, H, fps, title, font_path):
     if audio_label:
         cmd += ["-map", audio_label]
     cmd += [
-        "-c:v", "libx264", "-preset", "medium", "-crf", "23",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
         "-c:a", "aac", "-b:a", "192k",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         "-t", f"{total_s:.2f}",
@@ -291,10 +291,25 @@ def _sync_render(moments_id: int, entries, music_path, out_path, W, H, fps,
     with open(err_file, "w") as ef:
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=ef)
         start = time.time()
+        last_frame = 0
         while proc.poll() is None:
             try:
-                pct = min(99, int(((time.time() - start) / max(1.0, total_s)) * 100))
-                asyncio.run_coroutine_threadsafe(_update_progress(moment_id_ref, pct), loop)
+                # Parse the real frame progress from the ffmpeg log tail
+                # ("frame=  516 ... time=00:00:17.13 ...") for an honest pct.
+                pct = None
+                with open(err_file, "r", errors="replace") as ef:
+                    ef.seek(max(0, os.path.getsize(err_file) - 4096))
+                    tail = ef.read()
+                m = re.search(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", tail)
+                if m:
+                    elapsed = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                    if total_s > 0:
+                        pct = max(1, min(99, int((elapsed / total_s) * 100)))
+                if pct is None:
+                    pct = min(99, int(((time.time() - start) / max(1.0, total_s)) * 100))
+                if pct != last_frame:
+                    last_frame = pct
+                    asyncio.run_coroutine_threadsafe(_update_progress(moment_id_ref, pct), loop)
             except Exception:
                 pass
             time.sleep(PROGRESS_INTERVAL)
